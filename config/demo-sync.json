@@ -1,0 +1,12 @@
+{
+  "_nota": "Copy to sync-config.json (here or next to the scripts) and fill in. Never commit sync-config.json: it is in .gitignore. A read-only token is enough.",
+  "provider": "github",
+  "repo": "UncleDan/distro-tools-private",
+  "branch": "main",
+  "path": "",
+  "token": "IL_TUO_PERSONAL_ACCESS_TOKEN",
+  "_campi_opzionali": {
+    "path": "sub-folder of the repository holding wallpapers/ and apps/ (default: the root)",
+    "user": "ignored: the scripts only read"
+  }
+}

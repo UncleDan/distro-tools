@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# wallpapers.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 12-32-48
+# wallpapers.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-55-45
 #
-# Installs the wallpapers kept in the wallpapers/ folder of this repository so
-# that the desktop's own settings can select them, and optionally sets one.
+# Installs the wallpapers kept in the wallpapers/ folder of this repository
+# (plus those of distro-tools-private, when available) so that the desktop's
+# own settings can select them, and optionally sets one.
 #
 #   sudo ./wallpapers.sh install            for every user (/usr/share/...)
 #   ./wallpapers.sh install --user          only for you (~/.local/share/...)
@@ -60,6 +61,142 @@ run() {
 
 REAL_USER=${SUDO_USER:-$(id -un)}
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
+
+#------------------------------------------------------------------------------
+# Private resources (distro-tools-private) - same block in app-install.sh and
+# wallpapers.sh. Looked up in this order:
+#   1. --private DIR      a clone or a copy of the repository (USB stick...)
+#   2. distro-tools-private/ next to this repository, or inside it
+#   3. a read-only token: --token-file FILE, $DT_PRIVATE_TOKEN, or
+#      config/sync-config.json (or sync-config.json) next to the script, in the
+#      format of config/demo-sync.json. Only the folder needed is downloaded,
+#      into ~/.cache/distro-tools-private, and kept up to date.
+# --no-private skips all of it. Without any of them nothing changes.
+#------------------------------------------------------------------------------
+PRIV_DIR="" PRIV_OFF="" PRIV_TOKEN_FILE="" PRIV_ROOT=""
+PRIV_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+PRIV_SCRIPT_DIR="$(cd "$(dirname "$PRIV_SELF")" && pwd)"
+PRIV_REPO_DEFAULT="UncleDan/distro-tools-private"
+
+priv_as_user() { if [[ $EUID -eq 0 && $REAL_USER != root ]]; then runuser -u "$REAL_USER" -- "$@"; else "$@"; fi; }
+
+json_get() {  # file key -> value of a top-level string field
+    local f=$1 k=$2
+    if have jq; then
+        jq -r --arg k "$k" 'if (.[$k] | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null
+    elif have python3; then
+        python3 -c 'import json, sys
+v = json.load(open(sys.argv[1])).get(sys.argv[2])
+print(v if isinstance(v, str) else "")' "$f" "$k" 2>/dev/null
+    else
+        sed -n "s/^[[:space:]]*\"$k\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$f" | head -n1
+    fi
+}
+
+priv_config() {  # -> path of the sync configuration, if there is one
+    local f
+    for f in "$PRIV_SCRIPT_DIR/config/sync-config.json" "$PRIV_SCRIPT_DIR/sync-config.json"; do
+        [[ -f $f ]] && { printf '%s' "$f"; return 0; }
+    done
+    return 1
+}
+
+priv_is_pointer() { head -c 64 "$1" 2>/dev/null | grep -q '^version https://git-lfs'; }
+
+# private_fetch TOKEN REPO BRANCH SUBPATH CACHE: shallow, sparse clone of SUBPATH only
+private_fetch() {
+    local token=$1 repo=$2 branch=$3 sub=$4 cache=$5 url auth
+    url="https://github.com/$repo.git"
+    have git || { warn "private resources: git is needed to download them"; return 1; }
+    if [[ -n $DRY_RUN ]]; then
+        info "[dry-run] private resources: would download $sub/ from $repo into $cache"
+        [[ -d $cache/$sub ]]; return
+    fi
+    # the token is given to git through its environment only: it is never on a
+    # command line (visible in ps) nor written in $cache/.git/config
+    auth=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
+    local -a genv=(GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_COUNT=1
+                   GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+                   "GIT_CONFIG_VALUE_0=Authorization: Basic $auth")
+    if [[ -d $cache/.git && $(priv_as_user git -C "$cache" remote get-url origin 2>/dev/null) != "$url" ]]; then
+        rm -rf -- "$cache"            # another repository in the configuration
+    fi
+    info "private resources: $sub/ from $repo ($branch)"
+    if [[ ! -d $cache/.git ]]; then
+        priv_as_user mkdir -p "${cache%/*}" || return 1
+        if ! priv_as_user env "${genv[@]}" git clone -q --depth 1 --filter=blob:none --sparse \
+                --branch "$branch" "$url" "$cache"; then
+            warn "private resources: cannot download $repo (token, repository, branch or network?)"
+            rm -rf -- "$cache"; return 1
+        fi
+    elif ! { priv_as_user env "${genv[@]}" git -C "$cache" fetch -q --depth 1 origin "$branch" &&
+             priv_as_user env "${genv[@]}" git -C "$cache" reset -q --hard FETCH_HEAD; }; then
+        warn "private resources: cannot update $cache, using the copy already there"
+    fi
+    priv_as_user env "${genv[@]}" git -C "$cache" sparse-checkout add "$sub" || return 1
+    if have git-lfs || git lfs version >/dev/null 2>&1; then
+        priv_as_user git -C "$cache" lfs install --local >/dev/null 2>&1
+        priv_as_user env "${genv[@]}" git -C "$cache" lfs pull --include="$sub/**" ||
+            warn "private resources: cannot download the Git LFS files of $sub/"
+    fi
+    return 0
+}
+
+# private_find SUBDIR (wallpapers, apps/pcloud...): sets PRIV_ROOT to a folder holding it
+private_find() {
+    local sub=$1 d cfg token="" repo="" branch="" path="" prov cache
+    PRIV_ROOT=""
+    [[ -n $PRIV_OFF ]] && return 1
+    if [[ -n $PRIV_DIR ]]; then
+        [[ -d $PRIV_DIR/$sub ]] || { warn "--private: $PRIV_DIR/$sub not found"; return 1; }
+        PRIV_ROOT=$PRIV_DIR; return 0
+    fi
+    for d in "$PRIV_SCRIPT_DIR/../distro-tools-private" "$PRIV_SCRIPT_DIR/distro-tools-private"; do
+        [[ -d $d/$sub ]] && { PRIV_ROOT=$(readlink -f "$d"); return 0; }
+    done
+    cfg=$(priv_config) || cfg=""
+    if [[ -n $PRIV_TOKEN_FILE ]]; then
+        [[ -r $PRIV_TOKEN_FILE ]] || { warn "--token-file: cannot read $PRIV_TOKEN_FILE"; return 1; }
+        token=$(tr -d ' \t\r\n' < "$PRIV_TOKEN_FILE")
+    elif [[ -n ${DT_PRIVATE_TOKEN:-} ]]; then
+        token=$DT_PRIVATE_TOKEN
+    elif [[ -n $cfg ]]; then
+        token=$(json_get "$cfg" token)
+    fi
+    if [[ -n $cfg ]]; then
+        prov=$(json_get "$cfg" provider)
+        [[ -z $prov || $prov == github ]] || { warn "$cfg: provider '$prov' not supported (only github)"; return 1; }
+        repo=$(json_get "$cfg" repo) branch=$(json_get "$cfg" branch) path=$(json_get "$cfg" path)
+        [[ $(stat -c %a "$cfg" 2>/dev/null) == *[1-7] ]] &&
+            warn "$cfg contains a token and other users can read it: chmod 600 \"$cfg\""
+    fi
+    [[ -n $token && $token != IL_TUO_* && $token != YOUR_* ]] || return 1
+    repo=${repo:-$PRIV_REPO_DEFAULT} branch=${branch:-main}
+    path=${path#/}; path=${path%/}
+    cache="$REAL_HOME/.cache/distro-tools-private"
+    private_fetch "$token" "$repo" "$branch" "${path:+$path/}$sub" "$cache" || return 1
+    PRIV_ROOT="$cache${path:+/$path}"
+    [[ -d $PRIV_ROOT/$sub ]] || { [[ -n $DRY_RUN ]] || warn "$repo: no $sub/ folder"; PRIV_ROOT=""; return 1; }
+}
+
+# private_opt "$@": parse one private-resources option, returns how many words it used (0 = not ours)
+private_opt() {
+    case $1 in
+        --private)    [[ -n ${2:-} ]] || die "--private needs a folder"
+                      [[ -d $2 ]] || die "--private: $2 is not a folder"
+                      PRIV_DIR=$(readlink -f "$2"); return 2 ;;
+        --token-file) [[ -n ${2:-} ]] || die "--token-file needs a file"
+                      PRIV_TOKEN_FILE=$(readlink -f "$2"); return 2 ;;
+        --no-private) PRIV_OFF=1; return 1 ;;
+    esac
+    return 0
+}
+PRIVATE_HELP="Private resources (distro-tools-private, see README):
+      --private DIR     Use this copy of the private repository
+      --token-file FILE Read-only GitHub token to download it
+      --no-private      Do not use the private resources
+  Otherwise: distro-tools-private/ next to this repository, then a token in
+  \$DT_PRIVATE_TOKEN or config/sync-config.json (copy of config/demo-sync.json)."
 
 #------------------------------------------------------------------------------
 # Desktop detection
@@ -154,12 +291,31 @@ own() {  # give user-mode files to the real user
 # Titles and authors come from <collection>/index.tsv when present:
 #   file <TAB> title <TAB> author <TAB> source URL <TAB> license
 #------------------------------------------------------------------------------
+# Collections of this repository first, then the private ones (same name: the
+# private one wins). COL_DIR[collection] = its folder.
+declare -A COL_DIR=()
+COL_ORDER=()
+load_catalog() {
+    local base d c
+    local -a bases=("$SRC_DIR")
+    if private_find wallpapers; then
+        bases+=("$PRIV_ROOT/wallpapers")
+        info "private wallpapers: $PRIV_ROOT/wallpapers"
+    fi
+    for base in "${bases[@]}"; do
+        for d in "$base"/*/; do
+            d=${d%/}; c=${d##*/}
+            images "$d" | grep -q . || continue
+            [[ -n ${COL_DIR[$c]:-} ]] || COL_ORDER+=("$c")
+            COL_DIR[$c]=$d
+        done
+    done
+}
 collections() {
-    local d
-    for d in "$SRC_DIR"/*/; do
-        d=${d%/}
-        [[ -n $COLLECTION && ${d##*/} != "$COLLECTION" ]] && continue
-        images "$d" | grep -q . && echo "${d##*/}"
+    local c
+    for c in "${COL_ORDER[@]}"; do
+        [[ -n $COLLECTION && $c != "$COLLECTION" ]] && continue
+        echo "$c"
     done
 }
 images() { local f; for f in "$1"/*.{jpg,jpeg,png,webp,svg,JPG,JPEG,PNG}; do [[ -f $f ]] && echo "$f"; done; }
@@ -197,7 +353,7 @@ register_kde() {  # collection dest-dir
     local c=$1 dest=$2 f stem title author src lic id pkg size
     while IFS= read -r f; do
         stem=${f##*/}; stem=${stem%.*}
-        IFS=$'\t' read -r title author src lic <<<"$(meta "$SRC_DIR/$c" "$f")"
+        IFS=$'\t' read -r title author src lic <<<"$(meta "${COL_DIR[$c]}" "$f")"
         id="$FOLDER-$c-$stem"
         pkg=$(kde_dir)/$id
         size=$(img_size "$f")
@@ -214,7 +370,7 @@ register_kde() {  # collection dest-dir
 }
 "
         own "$pkg"
-    done < <(images "$SRC_DIR/$c")
+    done < <(images "${COL_DIR[$c]}")
     ok "KDE Plasma: packages in $(kde_dir)/$FOLDER-$c-*"
 }
 
@@ -225,7 +381,7 @@ register_xml() {  # gnome|cinnamon|mate collection dest-dir
 <wallpapers>
 "
     while IFS= read -r f; do
-        IFS=$'\t' read -r title author _ _ <<<"$(meta "$SRC_DIR/$c" "$f")"
+        IFS=$'\t' read -r title author _ _ <<<"$(meta "${COL_DIR[$c]}" "$f")"
         out+="  <wallpaper deleted=\"false\">
     <name>$(xml_escape "$title${author:+ ($author)}")</name>
     <filename>$(xml_escape "$dest/${f##*/}")</filename>
@@ -235,7 +391,7 @@ register_xml() {  # gnome|cinnamon|mate collection dest-dir
     <scolor>#000000</scolor>
   </wallpaper>
 "
-    done < <(images "$SRC_DIR/$c")
+    done < <(images "${COL_DIR[$c]}")
     out+="</wallpapers>
 "
     x=$(xml_file "$kind" "$c")
@@ -255,25 +411,24 @@ register_lxqt() {  # collection dest-dir
 }
 
 cmd_install() {
-    [[ -d $SRC_DIR ]] || die "Folder not found: $SRC_DIR"
     local cols c dest f de=${DE:-$(detect_de)}
     mapfile -t cols < <(collections)
-    (( ${#cols[@]} )) || die "No wallpapers found in $SRC_DIR${COLLECTION:+/$COLLECTION}"
+    (( ${#cols[@]} )) || die "No wallpapers found in $SRC_DIR${COLLECTION:+ (collection $COLLECTION)}"
     section "$PROG $VERSION - install (${MODE}, desktop: $(de_name "$de"))${DRY_RUN:+  [DRY RUN]}"
     for c in "${cols[@]}"; do
         dest=$(bg_dir "$c")
         run install -d "$dest"
         while IFS= read -r f; do
             run install -m 0644 "$f" "$dest/"
-        done < <(images "$SRC_DIR/$c")
+        done < <(images "${COL_DIR[$c]}")
         # credits travel with the images
         local a ncred=0
-        for a in "$SRC_DIR/ATTRIBUTION.md" "$SRC_DIR/$c/ATTRIBUTION.md" "$SRC_DIR/$c/index.tsv"; do
+        for a in "${COL_DIR[$c]%/*}/ATTRIBUTION.md" "${COL_DIR[$c]}/ATTRIBUTION.md" "${COL_DIR[$c]}/index.tsv"; do
             [[ -f $a ]] && run install -m 0644 "$a" "$dest/" && ((ncred++))
         done
         (( ncred )) || warn "$c: no ATTRIBUTION.md / index.tsv found to copy"
         own "$(data_dir)/backgrounds/$FOLDER"
-        ok "$c: $(images "$SRC_DIR/$c" | wc -l) image(s) and $ncred credit file(s) in $dest"
+        ok "$c: $(images "${COL_DIR[$c]}" | wc -l) image(s) and $ncred credit file(s) in $dest"
         case $de in
             kde)            register_kde "$c" "$dest" ;;
             gnome|budgie)   register_xml gnome "$c" "$dest" ;;
@@ -322,11 +477,11 @@ cmd_list() {
         printf '%s%s%s\n' "$C_BOLD" "$c" "$C_0"
         while IFS= read -r f; do
             ((n++))
-            IFS=$'\t' read -r title author _ _ <<<"$(meta "$SRC_DIR/$c" "$f")"
+            IFS=$'\t' read -r title author _ _ <<<"$(meta "${COL_DIR[$c]}" "$f")"
             inst=""
             [[ -f $(bg_dir "$c")/${f##*/} ]] && inst=" ${C_G}[installed]${C_0}"
             printf '  %2d  %-26s %-20s %s%s\n' "$n" "$title" "${author:--}" "${f##*/}" "$inst"
-        done < <(images "$SRC_DIR/$c")
+        done < <(images "${COL_DIR[$c]}")
     done
 }
 
@@ -351,7 +506,7 @@ cmd_status() {
 resolve_image() {
     local what=$1 c f title n=0 all=() hit=""
     for c in $(collections); do
-        while IFS= read -r f; do all+=("$c|$f"); done < <(images "$SRC_DIR/$c")
+        while IFS= read -r f; do all+=("$c|$f"); done < <(images "${COL_DIR[$c]}")
     done
     (( ${#all[@]} )) || return 1
     if [[ -f $what ]]; then readlink -f "$what"; return 0; fi
@@ -364,7 +519,7 @@ resolve_image() {
         for e in "${all[@]}"; do
             ((n++))
             c=${e%%|*} f=${e#*|}
-            IFS=$'\t' read -r title _ _ _ <<<"$(meta "$SRC_DIR/$c" "$f")"
+            IFS=$'\t' read -r title _ _ _ <<<"$(meta "${COL_DIR[$c]}" "$f")"
             if [[ ${title,,} == "${what,,}" || ${f##*/} == *"$what"* || ${title,,} == *"${what,,}"* ]]; then hit=$e; break; fi
         done
     fi
@@ -385,9 +540,9 @@ choose_image() {
     for c in $(collections); do
         while IFS= read -r f; do
             ((n++))
-            IFS=$'\t' read -r title author _ _ <<<"$(meta "$SRC_DIR/$c" "$f")"
+            IFS=$'\t' read -r title author _ _ <<<"$(meta "${COL_DIR[$c]}" "$f")"
             args+=("$n" "$title${author:+ - $author}")
-        done < <(images "$SRC_DIR/$c")
+        done < <(images "${COL_DIR[$c]}")
     done
     if have whiptail && [[ -z $NO_TUI ]]; then
         args+=(random "A random one")
@@ -407,7 +562,7 @@ cmd_set() {
         what=$(choose_image)
     fi
     img=$(resolve_image "$what") || die "Wallpaper not found: $what (see: $ME list)"
-    if [[ $img == "$SRC_DIR"/* ]]; then
+    if [[ $img != */backgrounds/"$FOLDER"/* ]]; then
         warn "Not installed yet: setting it from the repository folder (it stops working if the folder moves; run '$ME install' first)"
     fi
     de=${DE:-$(detect_de)}
@@ -476,13 +631,15 @@ Options:
       --user       Only for you, in ~/.local/share (default otherwise)
       --de DESKTOP Desktop instead of the detected one: $(de_ids)all
                    ("all" registers for KDE, GNOME, Cinnamon, MATE and LXQt)
-  -c, --collection NAME   Only this folder of wallpapers/ (default: all)
+  -c, --collection NAME   Only this collection (folder of wallpapers/; default: all)
   -f, --folder NAME       Sub-folder of backgrounds/ to install into (default: custom)
   -s, --set WHAT   With install: also set this wallpaper
   -y, --yes        Do not ask
   -n, --dry-run    Show what would be done
       --no-tui     Plain questions instead of whiptail
   -h, --help       This help
+
+$PRIVATE_HELP
 
 Examples:
   sudo $ME install --set random
@@ -510,7 +667,10 @@ menu() {
 
 main() {
     local cmd="" args=()
+    local used
     while (( $# )); do
+        private_opt "$@"; used=$?
+        if (( used )); then shift "$used"; continue; fi
         case $1 in
             --system)        MODE=system ;;
             --user)          MODE=user ;;
@@ -536,6 +696,7 @@ main() {
     [[ $MODE == system ]] && ! is_root && [[ -z $DRY_RUN ]] && [[ $cmd == install || $cmd == remove ]] \
         && die "--system needs root: sudo $ME $cmd"
     [[ -n $cmd ]] || cmd=$(menu)
+    case $cmd in install|install-set|set|list) load_catalog ;; esac
     case $cmd in
         install)     cmd_install ;;
         install-set) [[ -n $SET_WHAT ]] || SET_WHAT=$(choose_image); cmd_install ;;
