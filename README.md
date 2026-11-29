@@ -424,6 +424,43 @@ sudo ./app-install.sh -N --prefer tarball firefox zen
 Exit status: `0` everything installed, `1` something failed, `3` something needs a manual
 step (pCloud or Invoicex not downloaded yet) — handy in scripts.
 
+## Private resources
+
+The installers that cannot be downloaded automatically (`pcloud`, `invoicex`) are also
+taken from `apps/<id>/` of the private repository `distro-tools-private`, before
+`~/Downloads`; `--file ID=PATH` still wins.
+
+Where the private resources are looked for, in this order:
+
+1. `--private DIR`: a clone or a copy of `distro-tools-private` (a USB stick, a share…);
+2. `distro-tools-private/` next to this repository (cloned by hand), or inside it;
+3. a **read-only token**, to download it: `--token-file FILE`, the variable
+   `DT_PRIVATE_TOKEN` (with sudo: `sudo DT_PRIVATE_TOKEN=… ./script`), or
+   `config/sync-config.json` next to the scripts (also `sync-config.json` beside them).
+   Only the folder needed is downloaded, into `~/.cache/distro-tools-private`, and
+   updated at every run; Git LFS files need `git-lfs`.
+
+`--no-private` ignores them; with none of these the script works as before.
+The configuration has the same format as the one of Gestione Competizioni —
+copy [`config/demo-sync.json`](config/demo-sync.json) to `config/sync-config.json`:
+
+```json
+{
+  "provider": "github",
+  "repo": "UncleDan/distro-tools-private",
+  "branch": "main",
+  "path": "",
+  "token": "github_pat_…"
+}
+```
+
+`path` is the sub-folder holding `wallpapers/` and `apps/` (default: the root of the
+repository); `user` and other fields are ignored, since the scripts only read.
+`sync-config.json` is in `.gitignore`: never commit it, and keep it private
+(`chmod 600`, the script warns otherwise). The token is a *fine-grained* one limited to
+`distro-tools-private` with **Contents: read-only**; it is handed to git through the
+environment only, never on the command line nor in the clone's `.git/config`.
+
 ## Notes
 
 - The checklist uses `whiptail` (plain y/n questions when it is missing or with

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 10-37-22
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-55-33
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -57,6 +57,142 @@ esac
 # The real user (for AppImages/tarballs installed with --user and for downloads)
 REAL_USER=${SUDO_USER:-$(id -un)}
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
+
+#------------------------------------------------------------------------------
+# Private resources (distro-tools-private) - same block in app-install.sh and
+# wallpapers.sh. Looked up in this order:
+#   1. --private DIR      a clone or a copy of the repository (USB stick...)
+#   2. distro-tools-private/ next to this repository, or inside it
+#   3. a read-only token: --token-file FILE, $DT_PRIVATE_TOKEN, or
+#      config/sync-config.json (or sync-config.json) next to the script, in the
+#      format of config/demo-sync.json. Only the folder needed is downloaded,
+#      into ~/.cache/distro-tools-private, and kept up to date.
+# --no-private skips all of it. Without any of them nothing changes.
+#------------------------------------------------------------------------------
+PRIV_DIR="" PRIV_OFF="" PRIV_TOKEN_FILE="" PRIV_ROOT=""
+PRIV_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+PRIV_SCRIPT_DIR="$(cd "$(dirname "$PRIV_SELF")" && pwd)"
+PRIV_REPO_DEFAULT="UncleDan/distro-tools-private"
+
+priv_as_user() { if [[ $EUID -eq 0 && $REAL_USER != root ]]; then runuser -u "$REAL_USER" -- "$@"; else "$@"; fi; }
+
+json_get() {  # file key -> value of a top-level string field
+    local f=$1 k=$2
+    if have jq; then
+        jq -r --arg k "$k" 'if (.[$k] | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null
+    elif have python3; then
+        python3 -c 'import json, sys
+v = json.load(open(sys.argv[1])).get(sys.argv[2])
+print(v if isinstance(v, str) else "")' "$f" "$k" 2>/dev/null
+    else
+        sed -n "s/^[[:space:]]*\"$k\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$f" | head -n1
+    fi
+}
+
+priv_config() {  # -> path of the sync configuration, if there is one
+    local f
+    for f in "$PRIV_SCRIPT_DIR/config/sync-config.json" "$PRIV_SCRIPT_DIR/sync-config.json"; do
+        [[ -f $f ]] && { printf '%s' "$f"; return 0; }
+    done
+    return 1
+}
+
+priv_is_pointer() { head -c 64 "$1" 2>/dev/null | grep -q '^version https://git-lfs'; }
+
+# private_fetch TOKEN REPO BRANCH SUBPATH CACHE: shallow, sparse clone of SUBPATH only
+private_fetch() {
+    local token=$1 repo=$2 branch=$3 sub=$4 cache=$5 url auth
+    url="https://github.com/$repo.git"
+    have git || { warn "private resources: git is needed to download them"; return 1; }
+    if [[ -n $DRY_RUN ]]; then
+        info "[dry-run] private resources: would download $sub/ from $repo into $cache"
+        [[ -d $cache/$sub ]]; return
+    fi
+    # the token is given to git through its environment only: it is never on a
+    # command line (visible in ps) nor written in $cache/.git/config
+    auth=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
+    local -a genv=(GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_COUNT=1
+                   GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+                   "GIT_CONFIG_VALUE_0=Authorization: Basic $auth")
+    if [[ -d $cache/.git && $(priv_as_user git -C "$cache" remote get-url origin 2>/dev/null) != "$url" ]]; then
+        rm -rf -- "$cache"            # another repository in the configuration
+    fi
+    info "private resources: $sub/ from $repo ($branch)"
+    if [[ ! -d $cache/.git ]]; then
+        priv_as_user mkdir -p "${cache%/*}" || return 1
+        if ! priv_as_user env "${genv[@]}" git clone -q --depth 1 --filter=blob:none --sparse \
+                --branch "$branch" "$url" "$cache"; then
+            warn "private resources: cannot download $repo (token, repository, branch or network?)"
+            rm -rf -- "$cache"; return 1
+        fi
+    elif ! { priv_as_user env "${genv[@]}" git -C "$cache" fetch -q --depth 1 origin "$branch" &&
+             priv_as_user env "${genv[@]}" git -C "$cache" reset -q --hard FETCH_HEAD; }; then
+        warn "private resources: cannot update $cache, using the copy already there"
+    fi
+    priv_as_user env "${genv[@]}" git -C "$cache" sparse-checkout add "$sub" || return 1
+    if have git-lfs || git lfs version >/dev/null 2>&1; then
+        priv_as_user git -C "$cache" lfs install --local >/dev/null 2>&1
+        priv_as_user env "${genv[@]}" git -C "$cache" lfs pull --include="$sub/**" ||
+            warn "private resources: cannot download the Git LFS files of $sub/"
+    fi
+    return 0
+}
+
+# private_find SUBDIR (wallpapers, apps/pcloud...): sets PRIV_ROOT to a folder holding it
+private_find() {
+    local sub=$1 d cfg token="" repo="" branch="" path="" prov cache
+    PRIV_ROOT=""
+    [[ -n $PRIV_OFF ]] && return 1
+    if [[ -n $PRIV_DIR ]]; then
+        [[ -d $PRIV_DIR/$sub ]] || { warn "--private: $PRIV_DIR/$sub not found"; return 1; }
+        PRIV_ROOT=$PRIV_DIR; return 0
+    fi
+    for d in "$PRIV_SCRIPT_DIR/../distro-tools-private" "$PRIV_SCRIPT_DIR/distro-tools-private"; do
+        [[ -d $d/$sub ]] && { PRIV_ROOT=$(readlink -f "$d"); return 0; }
+    done
+    cfg=$(priv_config) || cfg=""
+    if [[ -n $PRIV_TOKEN_FILE ]]; then
+        [[ -r $PRIV_TOKEN_FILE ]] || { warn "--token-file: cannot read $PRIV_TOKEN_FILE"; return 1; }
+        token=$(tr -d ' \t\r\n' < "$PRIV_TOKEN_FILE")
+    elif [[ -n ${DT_PRIVATE_TOKEN:-} ]]; then
+        token=$DT_PRIVATE_TOKEN
+    elif [[ -n $cfg ]]; then
+        token=$(json_get "$cfg" token)
+    fi
+    if [[ -n $cfg ]]; then
+        prov=$(json_get "$cfg" provider)
+        [[ -z $prov || $prov == github ]] || { warn "$cfg: provider '$prov' not supported (only github)"; return 1; }
+        repo=$(json_get "$cfg" repo) branch=$(json_get "$cfg" branch) path=$(json_get "$cfg" path)
+        [[ $(stat -c %a "$cfg" 2>/dev/null) == *[1-7] ]] &&
+            warn "$cfg contains a token and other users can read it: chmod 600 \"$cfg\""
+    fi
+    [[ -n $token && $token != IL_TUO_* && $token != YOUR_* ]] || return 1
+    repo=${repo:-$PRIV_REPO_DEFAULT} branch=${branch:-main}
+    path=${path#/}; path=${path%/}
+    cache="$REAL_HOME/.cache/distro-tools-private"
+    private_fetch "$token" "$repo" "$branch" "${path:+$path/}$sub" "$cache" || return 1
+    PRIV_ROOT="$cache${path:+/$path}"
+    [[ -d $PRIV_ROOT/$sub ]] || { [[ -n $DRY_RUN ]] || warn "$repo: no $sub/ folder"; PRIV_ROOT=""; return 1; }
+}
+
+# private_opt "$@": parse one private-resources option, returns how many words it used (0 = not ours)
+private_opt() {
+    case $1 in
+        --private)    [[ -n ${2:-} ]] || die "--private needs a folder"
+                      [[ -d $2 ]] || die "--private: $2 is not a folder"
+                      PRIV_DIR=$(readlink -f "$2"); return 2 ;;
+        --token-file) [[ -n ${2:-} ]] || die "--token-file needs a file"
+                      PRIV_TOKEN_FILE=$(readlink -f "$2"); return 2 ;;
+        --no-private) PRIV_OFF=1; return 1 ;;
+    esac
+    return 0
+}
+PRIVATE_HELP="Private resources (distro-tools-private, see README):
+      --private DIR     Use this copy of the private repository
+      --token-file FILE Read-only GitHub token to download it
+      --no-private      Do not use the private resources
+  Otherwise: distro-tools-private/ next to this repository, then a token in
+  \$DT_PRIVATE_TOKEN or config/sync-config.json (copy of config/demo-sync.json)."
 
 #------------------------------------------------------------------------------
 # Application catalog
@@ -314,11 +450,24 @@ install_tarball() {
     ok "$name -> $dest"
 }
 
-# Look for a file downloaded by hand: --file ID=PATH, else ~/Downloads, ~/Scaricati, .
+# Look for a file downloaded by hand: --file ID=PATH, else apps/ID/ of the
+# private resources, else ~/Downloads, ~/Scaricati, .
 find_local() {  # id pattern(s)...
     local id=$1; shift
     [[ -n ${LOCAL_FILE[$id]:-} ]] && { printf '%s' "${LOCAL_FILE[$id]}"; return 0; }
     local d p f best=""
+    if private_find "apps/$id"; then
+        for f in "$PRIV_ROOT/apps/$id"/*; do
+            [[ -f $f ]] || continue
+            case ${f##*/} in .*|*.md|*.txt|*.tsv) continue ;; esac
+            [[ -z $best || $f -nt $best ]] && best=$f
+        done
+        if [[ -n $best ]] && priv_is_pointer "$best"; then
+            warn "${best##*/} is only a Git LFS pointer: install git-lfs (sudo apt install git-lfs) and run 'git lfs pull' in $PRIV_ROOT"
+            best=""
+        fi
+        [[ -n $best ]] && { info "private resources: ${best#"$PRIV_ROOT"/}"; printf '%s' "$best"; return 0; }
+    fi
     for d in "$REAL_HOME/Downloads" "$REAL_HOME/Scaricati" "$PWD"; do
         [[ -d $d ]] || continue
         for p in "$@"; do
@@ -456,7 +605,7 @@ local_pcloud() {
     local f
     f=$(find_local pcloud 'pcloud*' 'pCloud*')
     if [[ -z $f ]]; then
-        todo "pCloud: download the AppImage from $(app_field pcloud 5) into ~/Downloads, then run: sudo $ME pcloud  (or --file pcloud=/path/to/file)"
+        todo "pCloud: download the AppImage from $(app_field pcloud 5) into ~/Downloads (or apps/pcloud/ of distro-tools-private), then run: sudo $ME pcloud  (or --file pcloud=/path/to/file)"
         return 2
     fi
     info "using $f"
@@ -468,7 +617,7 @@ local_invoicex() {
     local f
     f=$(find_local invoicex 'invoicex*' 'Invoicex*')
     if [[ -z $f ]]; then
-        todo "Invoicex: download the Linux package from $(app_field invoicex 5) into ~/Downloads, then run: sudo $ME invoicex  (or --file invoicex=/path/to/file)"
+        todo "Invoicex: download the Linux package from $(app_field invoicex 5) into ~/Downloads (or apps/invoicex/ of distro-tools-private), then run: sudo $ME invoicex  (or --file invoicex=/path/to/file)"
         return 2
     fi
     info "using $f"
@@ -642,8 +791,9 @@ Usage: sudo $ME [options] [APP[:METHOD]...]
 Without APPs (and without --all / --missing) a checklist is shown. Applications:
 $(for id in $(app_ids); do printf '  %-12s %-20s methods: %s\n' "$id" "$(app_field "$id" 2)" "$(app_field "$id" 3)"; done)
 
-Methods: repo, deb, apt, appimage, tarball, local (a file downloaded by hand,
-searched in ~/Downloads, ~/Scaricati and the current directory).
+Methods: repo, deb, apt, appimage, tarball, local (a file downloaded by hand:
+apps/ID/ of the private resources, then ~/Downloads, ~/Scaricati and the
+current directory).
 Example: sudo $ME firefox thunderbird zen:tarball pcloud
 
 Selection (no checklist when one of these, or an APP, is given):
@@ -676,6 +826,9 @@ Interaction:
   -l, --list            Show what is installed and how, then exit
   -h, --help            This help
 
+$PRIVATE_HELP
+  With sudo the variable must be given after it: sudo DT_PRIVATE_TOKEN=... $ME
+
 Exit status: 0 everything installed, 1 something failed,
              3 something needs a manual step (e.g. pCloud/Invoicex not downloaded)
 
@@ -693,8 +846,10 @@ SELECTED=""
 MOZ_LANG=""
 
 main() {
-    local list_only="" all="" missing="" exclude="" prefer="" logfile="" args=()
+    local list_only="" all="" missing="" exclude="" prefer="" logfile="" args=() used
     while (( $# )); do
+        private_opt "$@"; used=$?
+        if (( used )); then shift "$used"; continue; fi
         case $1 in
             -a|--all)    all=1 ;;
             -m|--missing) missing=1 ;;

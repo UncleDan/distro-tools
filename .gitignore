@@ -1,0 +1,6 @@
+# Private resources: the sync configuration holds a token (see config/demo-sync.json)
+/config/*
+!/config/demo-sync.json
+**/sync-config.json
+# a copy of the private repository kept inside this one
+/distro-tools-private/
