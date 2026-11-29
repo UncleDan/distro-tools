@@ -1,8 +1,20 @@
 # distro-tools
 
 Standalone scripts that share the same interface: coloured output, checkbox
-lists driven by the arrow keys, and the same `YY.MM` version number. None of
-them depends on the others — copy just the one you need.
+lists driven by the arrow keys, the same `YY.MM` version number and the same
+switches to run them **without any list or question** — handy in scripts and
+cron jobs:
+
+| Switch | |
+|---|---|
+| `-y`, `--yes` | no lists, default choices, "yes" to the final confirmation |
+| `-N`, `--non-interactive` | like `-y`, and never ask anything: what is missing is an error |
+| `-n`, `--dry-run` | show what would be done, change nothing |
+| `-h`, `--help` / `-V`, `--version` | help / version |
+
+Selections can be given on the command line too (`--repos`, `--files`,
+`--scripts`, `--users`, `--apps`): the matching list is then skipped. None of
+the scripts depends on the others — copy just the one you need.
 
 | Script | What it does |
 |---|---|
@@ -53,6 +65,25 @@ Export or Import, never both: picking one automatically clears the other.
    machine — USB stick, `scp`, shared folder.
 3. **Target machine** — run `./repo-sync.sh import`. It re-creates the
    repository files and the keys, then runs `apt update`.
+
+## Command line (no lists, no questions)
+
+```
+./repo-sync.sh list                                   # repository ids
+./repo-sync.sh export --repos chrome,vscode -y
+sudo ./repo-sync.sh import --all --overwrite -y
+sudo ./repo-sync.sh import --repos claude --strict -N
+./repo-sync.sh import --all -n                        # dry run
+```
+
+| Option | |
+|---|---|
+| `--repos ID,ID` / `--all` | which repositories (ids from `list`); no list |
+| `--overwrite` / `--no-overwrite` | replace what is already there / never (default answer: no) |
+| `--no-verify` | import: skip the online key check |
+| `--strict` | import: abort when a key cannot be checked (default: install it) |
+| `--ignore-installed-mismatch` | import: go on when a key *already installed* does not match its official one (default: stop) |
+| `--no-update` | import: skip `apt update` |
 
 ## The checkbox interface
 
@@ -419,6 +450,24 @@ for name, version and ID one at a time; the ID defaults to a slug of the name
 
 The old positional form still works: `./rename-distro.sh "My Distro" 1.0`.
 
+## Command line (no lists, no questions)
+
+```
+sudo ./rename-distro.sh apply --name "My Distro" --ver 1.0 --id my-distro -y
+sudo ./rename-distro.sh apply --name "My Distro" --files os-release,lsb-release -y
+./rename-distro.sh apply --name "My Distro" -n        # dry run, no root needed
+./rename-distro.sh backups                            # list the backups
+sudo ./rename-distro.sh restore --backup latest -y
+```
+
+| Option | |
+|---|---|
+| `--name` / `--ver` / `--id` | the new identity (`--ver` because `--version` prints the script version) |
+| `--files LIST` | `os-release,lsb-release,issue,issue.net,motd` (default: the ones present) |
+| `--backup TS` | restore: a timestamp from `backups`, or `latest` |
+
+With `-y` a missing name is still asked if there is a terminal; with `-N` it is an error.
+
 ## What happens on apply
 
 1. A checkbox list of the five files, pre-ticked for the ones that exist.
@@ -567,21 +616,28 @@ environment only, never on the command line nor in the clone's `.git/config`.
 
 # clean-cache.sh
 
-Removes caches, thumbnails, crash dumps, browser session leftovers and other
-regenerable files for Thunderbird, Firefox, LibreWolf, Chrome, Chromium,
-pCloud and Konqueror/KDE.
+Frees space by removing **everything that can be downloaded or rebuilt again**
+for Thunderbird, Firefox, LibreWolf, Zen Browser, Chrome, Chromium, pCloud and
+Konqueror/KDE: caches, thumbnails, crash reports, telemetry, safe-browsing
+lists, media plugins, on-device AI models, search indexes and the local copies
+of IMAP mail. **Message filters are never deleted**, and POP3 mail / Local
+Folders — which exist only on this computer — are emptied only on explicit
+request (`--delete-pop3-mail`).
 
 ## Usage
 
 ```
-./clean-cache.sh                    # show the help
-./clean-cache.sh -c                 # current user, non-interactive
-./clean-cache.sh -a                 # pick the users, then the applications
-./clean-cache.sh -c -i              # current user, but ask first
-./clean-cache.sh --dry-run          # report only, delete nothing
-./clean-cache.sh firefox chrome     # current user, only these (implies -c)
-./clean-cache.sh --tb-mail none     # keep Thunderbird mail stores
-./clean-cache.sh --list             # print the application ids
+./clean-cache.sh                         # show the help
+./clean-cache.sh -c                      # current user, non-interactive
+./clean-cache.sh -a                      # pick the users, then the applications
+./clean-cache.sh -a -y                   # every user and application, no questions
+./clean-cache.sh --users alice,bob -y    # these users, no questions
+./clean-cache.sh -c -i                   # current user, but ask first
+./clean-cache.sh --dry-run               # report only, delete nothing
+./clean-cache.sh firefox zen             # current user, only these (implies -c)
+./clean-cache.sh --apps thunderbird --keep-imap
+./clean-cache.sh thunderbird --delete-pop3-mail   # also empty Mail/ (POP3)
+./clean-cache.sh --list                  # print the application ids
 ```
 
 Called with no argument at all it prints the help and exits — cleaning always
@@ -592,8 +648,8 @@ takes an explicit request.
 `-c` cleans the current user's home non-interactively: it still reports
 everything it removes, but asks nothing — no lists, no confirmation. Every
 application found is processed and no root privileges are needed. This is the
-cron-friendly mode. Naming applications on the command line implies it.
-Add `-i` if you want the lists and the confirmation in this mode too.
+cron-friendly mode. Naming applications on the command line (or `--apps`)
+implies it. Add `-i` if you want the lists and the confirmation in this mode too.
 
 `-a` / `--all` re-runs with `sudo` and opens two lists: first the user
 accounts (real accounts with a home directory, plus `root`), then the
@@ -610,31 +666,33 @@ when it is present in **at least one** of the selected users:
     [✓] Chromium                     found in 1 of 2 users
 ```
 
-Naming applications on the command line skips the second list. Sizes are
-reported per user and as a total.
+`--users alice,bob` skips the first list, naming applications skips the second,
+and `-y` / `-N` skip both (users with something to clean, every application
+found) as well as the final confirmation. Sizes are reported per user and as a total.
 
 ## What is deleted
 
 | Application | Removed |
 |---|---|
-| Firefox / LibreWolf | profile `cache`, `cache2`, `thumbnails`, `startupCache`, `offlinecache`, `storage/temporary`, `storage/cache`, Sync logs, session backups, `*.bak` `*.tmp` `*.corrupt`, crash minidumps, plus mesa/IPC caches for Firefox |
-| Thunderbird | profile caches, `global-messages-db.sqlite`, `*.msf` indexes, crash reports, temporary files, and the local mail stores (see below) |
-| Chrome / Chromium | `~/.cache` profile caches, `GPUCache`, `ShaderCache`, `Code Cache`, `DawnCache`, `GrShaderCache`, `Crash Reports`, `*.tmp` `*.log` `*.dmp` |
+| Firefox / LibreWolf / Zen | profile `cache`, `cache2`, `thumbnails`, `startupCache`, offline/jump-list/shader caches, `safebrowsing` lists, `gmp-*` media plugins (OpenH264, Widevine — downloaded again), the Cache API data of each site (`storage/default/<site>/cache`), `storage/temporary`, `storage/cache`, crash reports and minidumps, pending telemetry, Sync logs, session backups, `*.bak` `*.tmp` `*.corrupt`, plus the `~/.cache` profile caches and mesa/IPC caches for Firefox |
+| Thunderbird | everything above, the global search index (`global-messages-db.sqlite`), the `*.msf` folder indexes, the local copies of **IMAP** mail (`ImapMail/`, see below), crash reports, temporary files |
+| Chrome / Chromium | `~/.cache` profile caches, `GPUCache`, `ShaderCache`, `Code Cache`, `DawnCache`, `GraphiteDawnCache`, `GrShaderCache`, service-worker caches, `Safe Browsing`, downloaded components and on-device AI models (`optimization_guide_model_store`, `OptGuideOnDeviceModel`, …), `Crash Reports`, `Crashpad`, `BrowserMetrics`, `*.tmp` `*.log` `*.dmp` `*.pma` |
 | pCloud | cache and thumbnails, in both the `~/.pcloud` and `~/.local/share/pcloud` layouts |
 | Konqueror / KDE | Konqueror and KIO caches, KDE thumbnails (current and legacy), Plasma theme/SVG/icon caches, `*.kcache`, drkonqi crash reports |
 
-`storage/default` is left alone (persistent extension data), and Konqueror
-cookies and history are left alone as well.
+What stays: bookmarks, history, cookies, passwords, extensions and their data
+(the rest of `storage/default`: IndexedDB, local storage), preferences.
 
 ## Profiles
 
-For Firefox, LibreWolf and Thunderbird **every** profile is cleaned, not just
-the ones that happen to sit inside the application folder. Profiles are
+For Firefox, LibreWolf, Zen and Thunderbird **every** profile is cleaned, not
+just the ones that happen to sit inside the application folder. Profiles are
 collected from:
 
 - every subdirectory of the application folder, symlinks included;
 - every `Path=` entry in `profiles.ini`, relative or absolute;
-- the native, Flatpak (`~/.var/app/…`) and Snap (`~/snap/…`) locations.
+- the native, XDG (`~/.config/mozilla/firefox`), Flatpak (`~/.var/app/…`) and
+  Snap (`~/snap/…`) locations.
 
 An absolute `Path=` pointing outside the owning user's home is refused and
 reported — `profiles.ini` is user-writable, and in `-a` mode this runs as
@@ -657,29 +715,25 @@ to clear says so rather than staying silent:
 The same applies to an application with nothing to do — it reports "nothing to
 remove" instead of printing an empty section.
 
-**Thunderbird mail stores.** `Mail/` and `ImapMail/` can be handled three
-ways, set with `--tb-mail`:
+**Thunderbird mail.** The two mail stores are treated differently, because only
+one of them can be downloaded again:
 
-| Mode | Effect |
-|---|---|
-| `full` | the folders are emptied completely, message filters included |
-| `filters` | everything goes except `msgFilterRules.dat` — **the default** |
-| `none` | left untouched (`--no-tb-mail` is the same thing) |
+| Store | Contains | Default | Switch |
+|---|---|---|---|
+| `ImapMail/` | local copies of IMAP mail — they come back from the server | **emptied** | `--keep-imap` keeps them |
+| `Mail/` | POP3 mail and Local Folders (also drafts, templates, unsent messages) — they exist **only here** | **kept** | `--delete-pop3-mail` empties it |
 
-IMAP accounts resync from the server, but **POP3 mail and Local Folders are
-gone for good** in the first two modes.
+In both cases the account folders stay and **every message-filter file is kept**
+(`msgFilterRules.dat`, and any other file with "filter" in its name, such as
+`filterlog.html`). With `--delete-pop3-mail` POP3 messages still on the server are
+downloaded again (`popstate.dat` goes too); the rest is lost for good. When there is
+somebody at the terminal (`-a`, `-i`) that switch also asks to type `DELETE`; with
+`-y` / `-N` the switch itself is the confirmation.
 
-In `-a` mode the choice is asked once, as a single-choice list preset to
-"delete except message filters", and applies to every selected user:
-
-```
-  ❯ ( ) Delete the whole folders       message filters included
-    (•) Delete except message filters  keeps msgFilterRules.dat
-    ( ) Do not delete them             Mail/ and ImapMail/ untouched
-```
-
-Passing `--tb-mail` on the command line skips that question. In `-c` mode the
-default (`filters`) applies without asking.
+In `-a` mode the IMAP choice is asked once, preset to "delete the IMAP copies",
+and applies to every selected user; `--keep-imap` skips the question.
+The old `--tb-mail filters|none` and `--no-tb-mail` still work; `--tb-mail full`
+is refused, since filters are no longer deleted in any mode.
 
 ## Safety
 
@@ -825,9 +879,19 @@ from any directory.
 ./install-scripts.sh install --dir ~/bin
 ```
 
-`install` and `remove` re-run themselves with `sudo`; `status` does not need
-root. `--dir` puts the links somewhere else — `~/.local/bin` or `~/bin` if you
-would rather not touch a system directory.
+`install` and `remove` re-run themselves with `sudo` (unless the link directory
+is writable); `status` does not need root. `--dir` puts the links somewhere else —
+`~/.local/bin` or `~/bin` if you would rather not touch a system directory.
+
+Without lists or questions: `--scripts clean-cache,repo-sync` or `--all` choose
+the scripts, `--replace` / `--no-replace` decide about names already taken
+(default: keep them), plus `-y`, `-N`, `-n`:
+
+```
+sudo ./install-scripts.sh install --all -y
+./install-scripts.sh install --all --dir ~/.local/bin -y
+sudo ./install-scripts.sh remove --scripts clean-cache -y
+```
 
 ## Behaviour
 

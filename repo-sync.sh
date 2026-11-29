@@ -1,4 +1,5 @@
 #!/bin/bash
+# repo-sync.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-20-19
 # ===========================================================================
 #  repo-sync.sh  -  APT repository & signing key migration tool
 # ---------------------------------------------------------------------------
@@ -8,6 +9,7 @@
 #    ./repo-sync.sh export     run on the SOURCE machine, saves into ./data/repo
 #    ./repo-sync.sh import     run on the TARGET machine (root), installs them
 #    ./repo-sync.sh            asks which mode to run
+#    ./repo-sync.sh import --repos chrome,vscode -y     no lists, no questions
 #
 #  Both modes open a checkbox list:
 #    Up/Down  move      Space  toggle      A  all/none      Enter  confirm
@@ -15,7 +17,14 @@
 
 set -uo pipefail
 
-VERSION="26.08"
+VERSION="26.11"
+
+# Switches shared by every distro-tools script
+ASSUME_YES=false        # -y: no lists, default choices, "yes" to confirmations
+NONINTERACTIVE=false    # -N: like -y, and never fall back to asking anything
+ORIG_ARGS=("$@")        # for the re-run with sudo
+DRY_RUN=false           # -n: show what would be done, change nothing
+SEL_LIST=""             # selection given on the command line (ids, or "all")
 
 # Resolve symlinks, so the script still finds its own folder when it is
 # called through a link in /usr/local/bin.
@@ -24,6 +33,11 @@ SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 DATA_ROOT="$SCRIPT_DIR/data"
 DATA_DIR="$DATA_ROOT/repo"
 FPR_CACHE=""
+OVERWRITE="ask"         # ask | yes | no   (--overwrite / --no-overwrite)
+VERIFY=true             # --no-verify
+IGNORE_MISMATCH=false   # --ignore-installed-mismatch
+STRICT=false            # --strict: abort when a key cannot be checked
+NO_UPDATE=false         # --no-update: skip apt update after the import
 
 # ---------------------------------------------------------------------------
 #  Repository catalogue
@@ -84,7 +98,7 @@ tty_available() { { : < /dev/tty; } 2>/dev/null; }
 ask_yes_no() {
     local prompt="$1" default="${2:-n}" hint reply
     [ "$default" = "y" ] && hint="[Y/n]" || hint="[y/N]"
-    if ! tty_available; then
+    if $ASSUME_YES || ! tty_available; then
         [ "$default" = "y" ]; return $?
     fi
     while true; do
@@ -98,6 +112,15 @@ ask_yes_no() {
     done
 }
 
+# Final confirmation before acting: always "yes" with -y / -N.
+confirm() {   # confirm <prompt>
+    $ASSUME_YES && return 0
+    ask_yes_no "$1" n
+}
+
+# Is somebody there to answer lists and questions?
+interactive() { ! $ASSUME_YES && ! $NONINTERACTIVE && [ -t 1 ] && tty_available; }
+
 # ===========================================================================
 #  Checkbox list
 #
@@ -105,12 +128,12 @@ ask_yes_no() {
 #    cl_run "<title>"                     draw it, returns 1 if cancelled
 #    CL_STATE[i]                          0/1 after cl_run
 # ===========================================================================
-CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_EXCLUSIVE=0
+CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_ID=(); CL_EXCLUSIVE=0
 
 # cl_reset [exclusive]  -  pass 1 for a radio list: ticking one option
 #                          automatically unticks all the others.
-cl_reset() { CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_EXCLUSIVE="${1:-0}"; }
-cl_add()   { CL_LABEL+=("$1"); CL_STATE+=("$2"); CL_HINT+=("${3:-}"); }
+cl_reset() { CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_ID=(); CL_EXCLUSIVE="${1:-0}"; }
+cl_add()   { CL_LABEL+=("$1"); CL_STATE+=("$2"); CL_HINT+=("${3:-}"); CL_ID+=("${4:-$1}"); }
 
 cl_draw() {
     local cur="$1" i mark line
@@ -137,8 +160,8 @@ cl_run() {
     section "$title"
 
     # No terminal available: keep the proposed defaults and carry on.
-    if [ ! -t 1 ] || ! tty_available; then
-        warn "No interactive terminal, using the default selection."
+    if ! interactive; then
+        $ASSUME_YES || warn "No interactive terminal, using the default selection."
         cl_draw -1
         return 0
     fi
@@ -188,6 +211,39 @@ cl_run() {
         printf '\033[%dA' "$n"
         cl_draw "$cur"
     done
+}
+
+# cl_select <title> [what]: the selection given on the command line (SEL_LIST:
+# comma-separated ids, or "all") when there is one, otherwise the list.
+cl_select() {
+    local title="$1" what="${2:-item}" i id found
+    if [ -z "$SEL_LIST" ]; then cl_run "$title"; return; fi
+    for id in ${SEL_LIST//,/ }; do
+        [ "$id" = "all" ] && continue
+        found=0
+        for i in "${!CL_ID[@]}"; do [ "${CL_ID[$i]}" = "$id" ] && found=1; done
+        [ "$found" = "1" ] || die "Unknown or unavailable $what: $id (available: ${CL_ID[*]})"
+    done
+    for i in "${!CL_ID[@]}"; do
+        if [ "$SEL_LIST" = "all" ] || [[ ",$SEL_LIST," == *",${CL_ID[$i]},"* ]]; then
+            CL_STATE[$i]=1
+        else
+            CL_STATE[$i]=0
+        fi
+    done
+    section "$title"
+    cl_draw -1
+    return 0
+}
+
+# Replace something that is already there?  --overwrite / --no-overwrite,
+# otherwise ask (default "no", also with -y).
+overwrite_ok() {
+    case "$OVERWRITE" in
+        yes) info "overwriting (--overwrite)"; return 0 ;;
+        no)  return 1 ;;
+        *)   ask_yes_no "Overwrite it?" n ;;
+    esac
 }
 
 # ===========================================================================
@@ -338,10 +394,10 @@ run_export() {
         else
             state=1; hint=""
         fi
-        cl_add "$name" "$state" "$hint"
+        cl_add "$name" "$state" "$hint" "$id"
     done
 
-    cl_run "Select the repositories to export" || bye "Cancelled."
+    cl_select "Select the repositories to export" repository || bye "Cancelled."
 
     # ---- one-by-one overwrite confirmation -------------------------------
     local -a todo=()
@@ -352,7 +408,7 @@ run_export() {
             if [ -d "$DATA_DIR/$id" ] && compgen -G "$DATA_DIR/$id/keys/*" >/dev/null 2>&1; then
                 printf '\n'
                 warn "$name is already present in data/repo/$id"
-                if ! ask_yes_no "Overwrite it?" n; then
+                if ! overwrite_ok; then
                     info "$name skipped."
                     n=$((n+1)); continue
                 fi
@@ -363,6 +419,12 @@ run_export() {
     done
 
     [ "${#todo[@]}" -eq 0 ] && bye "Nothing selected."
+
+    if $DRY_RUN; then
+        section "Dry run — would export"
+        for i in "${todo[@]}"; do info "$(cat_field "$i" 2) → $DATA_DIR/$(cat_field "$i" 1)"; done
+        printf '\n'; exit 0
+    fi
 
     section "Exporting"
     mkdir -p "$DATA_DIR"
@@ -544,7 +606,7 @@ targets_of() {
 run_import() {
     if [ "$(id -u)" -ne 0 ]; then
         printf '%s  Root privileges are required, re-running with sudo...%s\n' "$C_DIM" "$C_RST"
-        exec sudo -- "$0" "$@"
+        exec sudo -- "$SELF" "${ORIG_ARGS[@]}"
     fi
 
     banner "repo-sync $VERSION  -  IMPORT  (target machine)"
@@ -577,14 +639,20 @@ run_import() {
         else
             state=1; hint=""
         fi
-        cl_add "$name" "$state" "$hint"
+        cl_add "$name" "$state" "$hint" "$(cat_field "$i" 1)"
     done
-    cl_add "Verify signing keys" 1 "exported + already installed — needs network"
+    cl_add "Verify signing keys" "$($VERIFY && echo 1 || echo 0)" \
+        "exported + already installed — needs network" verify
 
-    cl_run "Select what to install" || bye "Cancelled."
+    # On the command line the verification is a switch, not a list item.
+    if [ -n "$SEL_LIST" ] && [ "$SEL_LIST" != "all" ]; then
+        SEL_LIST="$SEL_LIST$($VERIFY && echo ,verify)"
+    fi
+    cl_select "Select what to install" repository || bye "Cancelled."
 
     local bad_installed=0
     local vidx=$(( ${#CL_STATE[@]} - 1 ))
+    if [ "$SEL_LIST" = "all" ]; then CL_STATE[$vidx]=$($VERIFY && echo 1 || echo 0); fi
     local do_verify="${CL_STATE[$vidx]}"
 
     # ---- one-by-one overwrite confirmation -------------------------------
@@ -602,7 +670,7 @@ run_import() {
                 printf '\n'
                 warn "$name is already present on this system:"
                 while IFS= read -r t; do [ -n "$t" ] && detail "$t"; done <<< "$existing"
-                if ! ask_yes_no "Overwrite it?" n; then
+                if ! overwrite_ok; then
                     info "$name skipped."
                     n=$((n+1)); continue
                 fi
@@ -659,11 +727,18 @@ run_import() {
             detail "fingerprint. Look into that repository before trusting it."
             if [ "${#todo[@]}" -gt 0 ]; then
                 detail "It is not one of the repositories being installed now."
-                ask_yes_no "Continue with the installation anyway?" n || bye "Cancelled."
+                if $IGNORE_MISMATCH; then
+                    warn "continuing (--ignore-installed-mismatch)"
+                else
+                    ask_yes_no "Continue with the installation anyway?" n || bye "Cancelled."
+                fi
             fi
         fi
         if [ "$unknown" = "1" ] && [ "${#todo[@]}" -gt 0 ]; then
             printf '\n'
+            if $STRICT; then
+                die "Aborted (--strict): some keys could not be checked. Nothing was installed."
+            fi
             ask_yes_no "Some keys could not be checked. Install them anyway?" y \
                 || bye "Cancelled."
         fi
@@ -683,14 +758,27 @@ run_import() {
     fi
 
     # ---- install ----------------------------------------------------------
+    if $DRY_RUN; then
+        section "Dry run — would install"
+        for i in "${todo[@]}"; do
+            info "$(cat_field "$i" 2)"
+            while IFS= read -r t; do detail "$t"; done < <(targets_of "$DATA_DIR/$(cat_field "$i" 1)")
+        done
+        printf '\n'; exit 0
+    fi
+
     section "Installing"
     for i in "${todo[@]}"; do import_one "$i"; done
 
-    section "Refreshing package lists"
-    if apt update; then
-        ok "apt update completed."
+    if $NO_UPDATE; then
+        info "apt update skipped (--no-update)."
     else
-        warn "apt update reported errors, check the output above."
+        section "Refreshing package lists"
+        if apt update; then
+            ok "apt update completed."
+        else
+            warn "apt update reported errors, check the output above."
+        fi
     fi
 
     printf '\n'; hr
@@ -703,19 +791,63 @@ run_import() {
 # ===========================================================================
 usage() {
     banner "repo-sync $VERSION"
-    printf '  %sUsage:%s %s [export|import]\n\n' "$C_B" "$C_RST" "$(basename "$0")"
+    printf '  %sUsage:%s %s [export|import|list] [options]\n\n' "$C_B" "$C_RST" "$(basename "$0")"
     printf '    %sexport%s   run on the source machine — saves repositories into ./data/repo\n' "$C_B" "$C_RST"
-    printf '    %simport%s   run on the target machine as root — installs them\n\n' "$C_B" "$C_RST"
-    printf '  With no argument the mode is asked interactively.\n\n'
+    printf '    %simport%s   run on the target machine as root — installs them\n' "$C_B" "$C_RST"
+    printf '    %slist%s     print the repository ids\n\n' "$C_B" "$C_RST"
+    printf '  %sSelection%s (no list when given)\n' "$C_B" "$C_RST"
+    printf '    %s--repos ID,ID%s           only these repositories (see list)\n' "$C_B" "$C_RST"
+    printf '    %s--all%s                   every repository found\n' "$C_B" "$C_RST"
+    printf '  %sBehaviour%s\n' "$C_B" "$C_RST"
+    printf '    %s--overwrite%s             replace what is already there without asking\n' "$C_B" "$C_RST"
+    printf '    %s--no-overwrite%s          never replace (the default answer)\n' "$C_B" "$C_RST"
+    printf '    %s--no-verify%s             import: do not check the keys online\n' "$C_B" "$C_RST"
+    printf '    %s--strict%s                import: abort when a key cannot be checked\n' "$C_B" "$C_RST"
+    printf '    %s--ignore-installed-mismatch%s  import: go on when a key already\n' "$C_B" "$C_RST"
+    printf '                            installed does not match its official one\n'
+    printf '    %s--no-update%s             import: skip apt update\n' "$C_B" "$C_RST"
+    printf '  %sCommon%s\n' "$C_B" "$C_RST"
+    printf '    %s-y, --yes%s               no lists, default choices, yes to confirmations\n' "$C_B" "$C_RST"
+    printf '    %s-N, --non-interactive%s   like -y and never ask (a mode is required)\n' "$C_B" "$C_RST"
+    printf '    %s-n, --dry-run%s           show what would be done, change nothing\n' "$C_B" "$C_RST"
+    printf '    %s-h, --help%s / %s-V, --version%s\n\n' "$C_B" "$C_RST" "$C_B" "$C_RST"
+    printf '  With no mode it is asked interactively.\n'
+    printf '  Example: %ssudo %s import --repos chrome,vscode -y%s\n\n' "$C_DIM" "$(basename "$0")" "$C_RST"
 }
 
-MODE="${1:-}"
+MODE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        export|import|list) MODE="$1" ;;
+        --repos)          shift; [ -n "${1:-}" ] || die "--repos needs a list of ids."; SEL_LIST="$1" ;;
+        --repos=*)        SEL_LIST="${1#*=}" ;;
+        --all)            SEL_LIST="all" ;;
+        --overwrite)      OVERWRITE="yes" ;;
+        --no-overwrite)   OVERWRITE="no" ;;
+        --no-verify)      VERIFY=false ;;
+        --verify)         VERIFY=true ;;
+        --strict)         STRICT=true ;;
+        --ignore-installed-mismatch) IGNORE_MISMATCH=true ;;
+        --no-update)      NO_UPDATE=true ;;
+        -y|--yes)         ASSUME_YES=true ;;
+        -N|--non-interactive) ASSUME_YES=true; NONINTERACTIVE=true ;;
+        -n|--dry-run)     DRY_RUN=true ;;
+        -V|--version)     printf 'repo-sync %s\n' "$VERSION"; exit 0 ;;
+        -h|--help|help)   usage; exit 0 ;;
+        *)                usage; die "Unknown argument: $1" ;;
+    esac
+    shift
+done
 
 case "$MODE" in
-    export)          run_export ;;
-    import)          shift || true; run_import "$@" ;;
-    -h|--help|help)  usage ;;
+    export) run_export ;;
+    import) run_import ;;
+    list)
+        for i in "${!CATALOGUE[@]}"; do
+            printf '%-12s %s\n' "$(cat_field "$i" 1)" "$(cat_field "$i" 2)"
+        done ;;
     "")
+        interactive || { usage; die "Say what to do: export or import."; }
         banner "repo-sync $VERSION"
         cl_reset 1
         cl_add "Export  (this is the source machine)" 1 ""
@@ -729,5 +861,4 @@ case "$MODE" in
             bye "Nothing selected."
         fi
         ;;
-    *) usage; die "Unknown mode: $MODE" ;;
 esac

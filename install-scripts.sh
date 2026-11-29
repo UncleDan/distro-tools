@@ -1,4 +1,5 @@
 #!/bin/bash
+# install-scripts.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-20-19
 # ===========================================================================
 #  install-scripts.sh  -  put these tools on your PATH
 # ---------------------------------------------------------------------------
@@ -12,19 +13,28 @@
 #    ./install-scripts.sh remove       remove the links
 #    ./install-scripts.sh status       show what is linked
 #    ./install-scripts.sh --dir DIR    use DIR instead of /usr/local/bin
+#    ./install-scripts.sh install --scripts clean-cache,repo-sync -y
 #
 #  The scripts are linked, not copied: this folder has to stay where it is.
 # ===========================================================================
 
 set -uo pipefail
 
-VERSION="26.08"
+VERSION="26.11"
+
+# Switches shared by every distro-tools script
+ASSUME_YES=false        # -y: no lists, default choices, "yes" to confirmations
+NONINTERACTIVE=false    # -N: like -y, and never fall back to asking anything
+ORIG_ARGS=("$@")        # for the re-run with sudo
+DRY_RUN=false           # -n: show what would be done, change nothing
+SEL_LIST=""             # selection given on the command line (ids, or "all")
 
 # Resolve symlinks, so the script still finds its own folder when it is
 # called through a link in /usr/local/bin.
 SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 BIN_DIR="/usr/local/bin"
+REPLACE="ask"           # ask | yes | no   (--replace / --no-replace)
 
 # ===========================================================================
 #  Presentation helpers
@@ -60,7 +70,7 @@ tty_available() { { : < /dev/tty; } 2>/dev/null; }
 ask_yes_no() {
     local prompt="$1" default="${2:-n}" hint reply
     [ "$default" = "y" ] && hint="[Y/n]" || hint="[y/N]"
-    if ! tty_available; then
+    if $ASSUME_YES || ! tty_available; then
         [ "$default" = "y" ]; return $?
     fi
     while true; do
@@ -74,13 +84,22 @@ ask_yes_no() {
     done
 }
 
+# Final confirmation before acting: always "yes" with -y / -N.
+confirm() {   # confirm <prompt>
+    $ASSUME_YES && return 0
+    ask_yes_no "$1" n
+}
+
+# Is somebody there to answer lists and questions?
+interactive() { ! $ASSUME_YES && ! $NONINTERACTIVE && [ -t 1 ] && tty_available; }
+
 # ===========================================================================
 #  Checkbox list  (cl_reset 1 for a single-choice list)
 # ===========================================================================
-CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_EXCLUSIVE=0
+CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_ID=(); CL_EXCLUSIVE=0
 
-cl_reset() { CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_EXCLUSIVE="${1:-0}"; }
-cl_add()   { CL_LABEL+=("$1"); CL_STATE+=("$2"); CL_HINT+=("${3:-}"); }
+cl_reset() { CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_ID=(); CL_EXCLUSIVE="${1:-0}"; }
+cl_add()   { CL_LABEL+=("$1"); CL_STATE+=("$2"); CL_HINT+=("${3:-}"); CL_ID+=("${4:-$1}"); }
 
 cl_draw() {
     local cur="$1" i mark line
@@ -106,8 +125,8 @@ cl_run() {
 
     section "$title"
 
-    if [ ! -t 1 ] || ! tty_available; then
-        warn "No interactive terminal, using the default selection."
+    if ! interactive; then
+        $ASSUME_YES || warn "No interactive terminal, using the default selection."
         cl_draw -1
         return 0
     fi
@@ -157,6 +176,29 @@ cl_run() {
     done
 }
 
+# cl_select <title> [what]: the selection given on the command line (SEL_LIST:
+# comma-separated ids, or "all") when there is one, otherwise the list.
+cl_select() {
+    local title="$1" what="${2:-item}" i id found
+    if [ -z "$SEL_LIST" ]; then cl_run "$title"; return; fi
+    for id in ${SEL_LIST//,/ }; do
+        [ "$id" = "all" ] && continue
+        found=0
+        for i in "${!CL_ID[@]}"; do [ "${CL_ID[$i]}" = "$id" ] && found=1; done
+        [ "$found" = "1" ] || die "Unknown or unavailable $what: $id (available: ${CL_ID[*]})"
+    done
+    for i in "${!CL_ID[@]}"; do
+        if [ "$SEL_LIST" = "all" ] || [[ ",$SEL_LIST," == *",${CL_ID[$i]},"* ]]; then
+            CL_STATE[$i]=1
+        else
+            CL_STATE[$i]=0
+        fi
+    done
+    section "$title"
+    cl_draw -1
+    return 0
+}
+
 # ===========================================================================
 #  Discovery
 # ===========================================================================
@@ -191,10 +233,12 @@ link_state() {
 }
 
 need_root() {
+    $DRY_RUN && return 0
+    [ -w "$BIN_DIR" ] && return 0
     if [ "$(id -u)" -ne 0 ]; then
         printf '%s  Root privileges are required to write in %s, re-running with sudo...%s\n' \
             "$C_DIM" "$BIN_DIR" "$C_RST"
-        exec sudo -- "$0" "$@"
+        exec sudo -- "$SELF" "${ORIG_ARGS[@]}"
     fi
 }
 
@@ -232,7 +276,7 @@ run_status() {
 #  Install
 # ===========================================================================
 run_install() {
-    need_root install --dir "$BIN_DIR"
+    need_root
     banner "install-scripts $VERSION  -  INSTALL"
     info "Link directory: ${C_B}$BIN_DIR${C_RST}"
 
@@ -255,7 +299,7 @@ run_install() {
             free)      cl_add "$(link_name "$f")" 1 "" ;;
         esac
     done
-    cl_run "Select the scripts to link" || bye "Cancelled."
+    cl_select "Select the scripts to link" script || bye "Cancelled."
 
     # ---- one-by-one confirmation for anything already there --------------
     local -a todo=()
@@ -276,7 +320,7 @@ run_install() {
                     else
                         detail "and it is a regular file, not a link"
                     fi
-                    if ask_yes_no "Replace it?" n; then
+                    if [ "$REPLACE" = "yes" ] || { [ "$REPLACE" = "ask" ] && ask_yes_no "Replace it?" n; }; then
                         todo+=("$f")
                     else
                         info "$name skipped."
@@ -291,6 +335,12 @@ run_install() {
     done
 
     [ "${#todo[@]}" -eq 0 ] && bye "Nothing to do."
+
+    if $DRY_RUN; then
+        section "Dry run — would link"
+        for f in "${todo[@]}"; do info "$BIN_DIR/$(link_name "$f") -> $f"; done
+        printf '\n'; exit 0
+    fi
 
     section "Linking"
     for f in "${todo[@]}"; do
@@ -320,7 +370,7 @@ run_install() {
 #  Remove
 # ===========================================================================
 run_remove() {
-    need_root remove --dir "$BIN_DIR"
+    need_root
     banner "install-scripts $VERSION  -  REMOVE"
     info "Link directory: ${C_B}$BIN_DIR${C_RST}"
 
@@ -336,7 +386,7 @@ run_remove() {
     for f in "${linked[@]}"; do
         cl_add "$(link_name "$f")" 1 "$BIN_DIR/$(link_name "$f")"
     done
-    cl_run "Select the links to remove" || bye "Cancelled."
+    cl_select "Select the links to remove" link || bye "Cancelled."
 
     local -a todo=() 
     local idx=0
@@ -345,6 +395,12 @@ run_remove() {
         idx=$((idx+1))
     done
     [ "${#todo[@]}" -eq 0 ] && bye "Nothing selected."
+
+    if $DRY_RUN; then
+        section "Dry run — would remove"
+        for f in "${todo[@]}"; do info "$BIN_DIR/$(link_name "$f")"; done
+        printf '\n'; exit 0
+    fi
 
     section "Removing"
     local name target
@@ -369,12 +425,20 @@ run_remove() {
 # ===========================================================================
 usage() {
     banner "install-scripts $VERSION"
-    printf '  %sUsage:%s %s [install|remove|status] [--dir DIR]\n\n' \
+    printf '  %sUsage:%s %s [install|remove|status] [options]\n\n' \
         "$C_B" "$C_RST" "$(basename "$0")"
     printf '    %sinstall%s      link the scripts into %s\n' "$C_B" "$C_RST" "$BIN_DIR"
     printf '    %sremove%s       remove those links\n' "$C_B" "$C_RST"
-    printf '    %sstatus%s       show what is linked right now\n' "$C_B" "$C_RST"
-    printf '    %s--dir DIR%s    use DIR instead of %s\n\n' "$C_B" "$C_RST" "$BIN_DIR"
+    printf '    %sstatus%s       show what is linked right now\n\n' "$C_B" "$C_RST"
+    printf '    %s--scripts LIST%s   only these (names without .sh, comma separated)\n' "$C_B" "$C_RST"
+    printf '    %s--all%s            every script of the folder\n' "$C_B" "$C_RST"
+    printf '    %s--replace%s        replace a link or file with the same name without asking\n' "$C_B" "$C_RST"
+    printf '    %s--no-replace%s     never replace (the default answer)\n' "$C_B" "$C_RST"
+    printf '    %s--dir DIR%s        use DIR instead of %s\n' "$C_B" "$C_RST" "$BIN_DIR"
+    printf '    %s-y, --yes%s               no lists, default choices, yes to confirmations\n' "$C_B" "$C_RST"
+    printf '    %s-N, --non-interactive%s   like -y and never ask (an action is required)\n' "$C_B" "$C_RST"
+    printf '    %s-n, --dry-run%s           show what would be done, change nothing\n' "$C_B" "$C_RST"
+    printf '    %s-h, --help%s / %s-V, --version%s\n\n' "$C_B" "$C_RST" "$C_B" "$C_RST"
     printf '  Each script is linked without its .sh extension, so\n'
     printf '  %sclean-cache.sh%s becomes %sclean-cache%s and runs from anywhere.\n' \
         "$C_DIM" "$C_RST" "$C_B" "$C_RST"
@@ -382,8 +446,6 @@ usage() {
 }
 
 MODE=""
-declare -a REST=()
-
 while [ $# -gt 0 ]; do
     case "$1" in
         install|remove|uninstall|status) MODE="$1" ;;
@@ -391,8 +453,17 @@ while [ $# -gt 0 ]; do
             shift
             [ -n "${1:-}" ] || die "--dir needs a directory."
             BIN_DIR="${1%/}" ;;
-        --dir=*) BIN_DIR="${1#*=}"; BIN_DIR="${BIN_DIR%/}" ;;
-        -h|--help) usage; exit 0 ;;
+        --dir=*)      BIN_DIR="${1#*=}"; BIN_DIR="${BIN_DIR%/}" ;;
+        --scripts)    shift; [ -n "${1:-}" ] || die "--scripts needs a list."; SEL_LIST="${1//.sh/}" ;;
+        --scripts=*)  SEL_LIST="${1#*=}"; SEL_LIST="${SEL_LIST//.sh/}" ;;
+        --all)        SEL_LIST="all" ;;
+        --replace)    REPLACE="yes" ;;
+        --no-replace) REPLACE="no" ;;
+        -y|--yes)     ASSUME_YES=true ;;
+        -N|--non-interactive) ASSUME_YES=true; NONINTERACTIVE=true ;;
+        -n|--dry-run) DRY_RUN=true ;;
+        -V|--version) printf 'install-scripts %s\n' "$VERSION"; exit 0 ;;
+        -h|--help)    usage; exit 0 ;;
         *) usage; die "Unknown argument: $1" ;;
     esac
     shift
@@ -403,14 +474,15 @@ case "$MODE" in
     remove|uninstall)   run_remove ;;
     status)             run_status ;;
     "")
+        interactive || { usage; die "Say what to do: install, remove or status."; }
         banner "install-scripts $VERSION"
         cl_reset 1
         cl_add "Install  (link into $BIN_DIR)" 1 ""
         cl_add "Remove   (delete the links)"   0 ""
         cl_add "Status   (what is linked)"     0 ""
         cl_run "What do you want to do?" || bye "Cancelled."
-        if   [ "${CL_STATE[0]}" = "1" ]; then run_install
-        elif [ "${CL_STATE[1]}" = "1" ]; then run_remove
+        if   [ "${CL_STATE[0]}" = "1" ]; then ORIG_ARGS=(install "${ORIG_ARGS[@]}"); run_install
+        elif [ "${CL_STATE[1]}" = "1" ]; then ORIG_ARGS=(remove "${ORIG_ARGS[@]}"); run_remove
         elif [ "${CL_STATE[2]}" = "1" ]; then run_status
         else bye "Nothing selected."
         fi
