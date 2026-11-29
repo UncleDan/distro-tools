@@ -10,6 +10,7 @@ them depends on the others — copy just the one you need.
 | `rename-distro.sh` | changes the name a Linux install reports about itself |
 | `clean-cache.sh` | clears caches and regenerable data, for one user or all of them |
 | `install-scripts.sh` | symlinks the others into `/usr/local/bin` so they run from anywhere |
+| `profile-sync.sh` | mirrors with rsync the browser and mail profiles of a winPenPack multi-installation (Chrome: the whole UserData) to the Linux programs, adding them to `profiles.ini` |
 
 ---
 
@@ -413,3 +414,80 @@ alone. The scripts themselves are never touched.
   script.
 - If the link directory is not on your `PATH`, the script says so instead of
   leaving you wondering why the short name does not work.
+
+---
+
+# profile-sync.sh
+
+Brings the portable profiles of a **winPenPack multi-installation** to Linux: every
+browser and mail profile found under `X-Software\<letter>\winPenPack\User` is mirrored
+with `rsync` into the folder the Linux program uses.
+
+```
+./profile-sync.sh                          # pick the profiles, then sync
+./profile-sync.sh --list                   # what was found, where it goes, what exists
+./profile-sync.sh -n                       # dry run: files to copy/delete, nothing written
+./profile-sync.sh -s /media/d/SSD512GB     # source (this is the default)
+./profile-sync.sh --apps thunderbird -y --force-overwrite
+./profile-sync.sh --profiles firefox:D:D---Delta,chrome:A:UserData -y --force-overwrite
+sudo ./profile-sync.sh --user daniele      # for another user
+```
+
+The source can be the drive holding `X-Software` (default `/media/d/SSD512GB`),
+`X-Software` itself or a single `<letter>` instance; `winPenPack` is matched in any
+case. The copy goes one way, winPenPack → Linux, and needs no root.
+
+## What is found
+
+Nothing is taken for granted: at every run the profiles are **recognised by their
+content** anywhere under `winPenPack\User` (up to five levels down), not by expected
+folder names:
+
+- a folder with `prefs.js` is a Firefox / LibreWolf / Zen / Thunderbird profile; the
+  program is the one it last ran with (`LastAppDir` in `compatibility.ini`), otherwise
+  the folder it sits in. Profiles of very old versions (e.g. Firefox 45 ESR) are listed
+  but not ticked;
+- a folder with `Local State` is a Chrome / Chromium **UserData**, taken as a whole with
+  all its profiles (`Default`, `Profile N`…), listed with the name and account of each.
+
+| Program | Linux folder (the first that exists, else the first) |
+|---|---|
+| Firefox | `~/.mozilla/firefox`, `~/.config/mozilla/firefox`, Flatpak, Snap |
+| LibreWolf | `~/.librewolf`, Flatpak |
+| Zen Browser | `~/.zen`, Flatpak |
+| Thunderbird | `~/.thunderbird`, Flatpak, Snap |
+| Chrome | `~/.config/google-chrome` (the whole UserData), Flatpak |
+| Chromium | `~/.config/chromium` (the whole UserData), Flatpak, Snap |
+
+`--dest APP=DIR` chooses another folder.
+
+## Overwriting
+
+- A Gecko profile goes into a folder **with the same name**, overwriting the one on this
+  PC if there is one; Chrome and Chromium replace the **whole UserData** folder.
+- Before starting, everything that would be overwritten is listed (with "copy of a
+  previous sync" or "NOT from winPenPack") and you have to type **`CONFERMA`**. On the
+  command line `--force-overwrite` goes on without asking; with `-y` / `-N` and no
+  `--force-overwrite` the script stops if anything would be overwritten.
+- Each copy is an **exact mirror**: what is not in winPenPack is deleted inside it
+  (`--no-delete` to keep it, `--backup` to save what is replaced or deleted in
+  `.profile-sync-backup/<date>/` next to it).
+- Caches, crash reports, telemetry and lock files are not copied (`--include-cache` to
+  copy them too); the Linux caches already there are left alone.
+- **`profiles.ini`** (Firefox, LibreWolf, Zen, Thunderbird): the profiles not listed yet
+  are added as new `[ProfileN]` sections; the other profiles, the default and the
+  `[Install…]` sections stay. A backup `profiles.ini.bak-<date>` is made before the first
+  change; the file is created if missing.
+- A program that is running is skipped (`--force` to sync anyway). Every synced folder
+  gets a `.profile-sync` file saying where it comes from.
+
+## Notes
+
+- Firefox, Zen and Thunderbird profiles move between Windows and Linux as they are,
+  saved passwords included.
+- Chrome encrypts saved passwords and cookies with a Windows key: on Linux they cannot be
+  opened, so you have to sign in again (Google sync brings passwords back). Bookmarks,
+  history, extensions and settings come across.
+- Options: `-l/--list`, `--apps`, `--profiles`/`--all`, `--force-overwrite`,
+  `--no-delete`, `--backup`, `--include-cache`, `--force`, `--dest APP=DIR`, `--user`,
+  plus the usual `-y`, `-N`, `-n`, `-V`, `-h`.
