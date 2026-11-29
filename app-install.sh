@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.2 - 2026-11-29 09-42-31
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 09-51-07
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -15,7 +15,7 @@
 set -o pipefail
 shopt -s nullglob
 
-VERSION="1.2"
+VERSION="26.11"
 PROG="app-install"
 ME=${0##*/}
 
