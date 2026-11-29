@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot-smoke-test.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.0 - 2026-11-28 19-49-00
+# pkg-snapshot-smoke-test.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.1 - 2026-11-28 20-06-30
 #
 # Quick non destructive checks: syntax, shellcheck (if installed), save into a
 # temporary directory, show, restore --dry-run --yes.
@@ -25,4 +25,5 @@ echo "== manifest";    tar -xzf "$tmp/test.tgz" -C "$tmp" && jq -e '.format == "
 echo "== show";        "$PS" show "$tmp/test.tgz" >/dev/null
 echo "== show dir";    "$PS" show "$tmp/test" --packages >/dev/null
 echo "== restore dry"; "$PS" restore "$tmp/test.tgz" --dry-run --yes --skip repos,apt >/dev/null
+echo "== diff";        "$PS" diff "$tmp/test.tgz" "$tmp/test" -f json | jq -e '.changes | length == 0' >/dev/null
 echo "OK"

@@ -29,11 +29,11 @@ belong to a user has `scope` (`system` or `user`) and `user` (empty for system).
 {
   "format": "pkg-snapshot",
   "format_version": 1,
-  "tool_version": "1.0",
+  "tool_version": "1.1",
   "created": "2026-11-28T19:45:27+01:00",
   "host": "mx-desktop",
   "saved_as_root": true,
-  "options": { "with_appimages": false, "with_opt": false, "with_debs": false, "with_profiles": false },
+  "options": { "appimages": "auto", "opt": "auto", "with_debs": false, "with_profiles": false },
 
   "system": {
     "id": "debian", "name": "Debian GNU/Linux", "version_id": "13", "codename": "trixie",
@@ -78,19 +78,23 @@ belong to a user has `scope` (`system` or `user`) and `user` (empty for system).
 
   "appimages": [
     { "scope": "user", "user": "daniele", "path": "/home/daniele/Applications/Obsidian.AppImage",
-      "file": "Obsidian.AppImage", "size": 123456789, "sha256": "", "archived": false }
+      "file": "Obsidian.AppImage", "size": 123456789, "sha256": "", "archived": false,
+      // catalog data (empty when unknown); download_url may contain %ARCH%
+      "app": "", "download_url": "", "page": "", "needs": [] }
   ],
 
   "tarballs": [
     // type: mozilla (application.ini found) | generic
     { "scope": "system", "user": "", "path": "/opt/firefox", "name": "firefox", "type": "mozilla",
       "product": "Firefox", "version": "145.0", "channel": "release", "lang": "it",
-      "size_kb": 280000, "archived": false }
+      "size_kb": 280000, "archived": false, "app": "", "page": "", "needs": [] }
   ],
 
   "desktop_files": [ { "scope": "system", "user": "", "path": "/usr/share/applications/firefox.desktop" } ],
   "icons":         [ { "scope": "user", "user": "daniele", "path": "/home/daniele/.local/share/icons/obsidian.png" } ],
-  "links":         [ { "scope": "system", "user": "", "path": "/usr/local/bin/firefox", "target": "/opt/firefox/firefox" } ],
+  "autostart":     [ { "scope": "user", "user": "daniele", "path": "/home/daniele/.config/autostart/pcloud.desktop" } ],
+  // type: link (symlink, target set) | script (small launcher script stored in files/)
+  "links":         [ { "scope": "system", "user": "", "type": "link", "path": "/usr/local/bin/firefox", "target": "/opt/firefox/firefox" } ],
 
   "profiles": []   // reserved for --with-profiles (future)
 }

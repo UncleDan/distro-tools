@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.0 - 2026-11-28 19-49-00
+# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.1 - 2026-11-28 20-06-30
 #
 # Save, restore and turn into an MX respin everything that is installed on a
 # Debian / MX Linux system: APT packages, APT repositories and signing keys,
@@ -14,7 +14,7 @@
 set -o pipefail
 shopt -s nullglob
 
-VERSION="1.0"
+VERSION="1.1"
 FORMAT_VERSION=1
 PROG="pkg-snapshot"
 ME=${0##*/}
@@ -199,10 +199,14 @@ Options:
       --7z             Pack as .7z instead of .tgz (needs 7z / 7zz)
   -u, --users LIST     Only these users (comma separated). Default: all human users
       --no-users       System-wide items only (no per-user Flatpak/AppImage/...)
-      --with-appimages Also store the AppImage files (can be big)
-      --with-opt       Also store the tarball applications (/opt/..., ~/.local/opt/...)
+      --appimages MODE AppImage files to store: auto (default: those that cannot be
+                       downloaded again automatically, e.g. pCloud, Avidemux),
+                       all, none
+      --with-appimages Same as --appimages all
+      --with-opt       Store ALL the tarball application folders (/opt/..., ~/.local/opt/...)
+      --no-opt         Store none of them (default: only known apps such as Invoicex)
       --with-debs      Also store the locally installed .deb packages (dpkg-repack)
-      --all-data       Same as --with-appimages --with-opt --with-debs
+      --all-data       Same as --appimages all --with-opt --with-debs
       --with-profiles  (reserved for a future release: user profiles)
       --keep-workdir   Do not delete the temporary directory (debug)
   -h, --help           This help
@@ -212,7 +216,7 @@ EOF
 cmd_save() {
     local outdir=$PWD name="" use7z="" users_filter="" no_users=""
     local keep=""
-    WITH_APPIMAGES="" WITH_OPT="" WITH_DEBS="" WITH_PROFILES=""
+    APPIMAGE_MODE=auto OPT_MODE=auto WITH_DEBS="" WITH_PROFILES=""
     while (( $# )); do
         case $1 in
             -o|--output)     outdir=$2; shift ;;
@@ -220,10 +224,13 @@ cmd_save() {
             --7z)            use7z=1 ;;
             -u|--users)      users_filter=$2; shift ;;
             --no-users)      no_users=1 ;;
-            --with-appimages) WITH_APPIMAGES=1 ;;
-            --with-opt)      WITH_OPT=1 ;;
+            --with-appimages) APPIMAGE_MODE=all ;;
+            --appimages)     APPIMAGE_MODE=$2; shift
+                             [[ $APPIMAGE_MODE =~ ^(auto|all|none)$ ]] || die "--appimages: auto, all or none" ;;
+            --with-opt)      OPT_MODE=all ;;
+            --no-opt)        OPT_MODE=none ;;
             --with-debs)     WITH_DEBS=1 ;;
-            --all-data)      WITH_APPIMAGES=1 WITH_OPT=1 WITH_DEBS=1 ;;
+            --all-data)      APPIMAGE_MODE=all OPT_MODE=all WITH_DEBS=1 ;;
             --with-profiles) WITH_PROFILES=1 ;;
             --keep-workdir)  keep=1 ;;
             -h|--help)       usage_save; exit 0 ;;
@@ -256,6 +263,7 @@ cmd_save() {
 
     section "$PROG $VERSION - saving to $outdir/$name"
     build_owned_index
+    load_user_catalog
 
     # Users
     USERS_JSON=()
@@ -504,41 +512,99 @@ save_snap() {
 
 #------------------------------------------------------------------------------
 APPIMAGES_JSON=()
+CAPTURED_PATHS=()   # tarball dirs and AppImages found (used to recognise launcher scripts)
+
+# Known applications.  Fields (separated by |):
+#   name regex (case insensitive, on the AppImage file or application directory name)
+#   key | direct AppImage download URL (%ARCH% = x86_64 / aarch64) | web page
+#   | APT packages the application needs (space separated)
+# Extra entries can be added in ~/.config/pkg-snapshot/catalog.conf (same format).
+# Applications without a direct URL are stored in the snapshot by default.
+APP_CATALOG=(
+    '^zen([-_. ]|$)|zen|https://github.com/zen-browser/desktop/releases/latest/download/zen-%ARCH%.AppImage|https://zen-browser.app/download/|'
+    '^pcloud|pcloud||https://www.pcloud.com/download-free-online-cloud-file-storage.html|fuse3 libfuse2t64'
+    '^avidemux|avidemux||https://avidemux.sourceforge.net/download.html|libfuse2t64'
+    '^invoicex|invoicex||https://www.invoicex.it/|default-jre'
+)
+load_user_catalog() {
+    local f l
+    for f in "${SUDO_USER:+$(user_home "$SUDO_USER")/.config/$PROG/catalog.conf}" "$HOME/.config/$PROG/catalog.conf"; do
+        [[ -n $f && -r $f ]] || continue
+        while IFS= read -r l; do
+            [[ $l =~ ^[[:space:]]*(#|$) ]] && continue
+            APP_CATALOG=("$l" "${APP_CATALOG[@]}")
+        done < "$f"
+    done
+}
+
+# catalog_lookup NAME -> sets CAT_KEY CAT_URL CAT_PAGE (empty if unknown)
+catalog_lookup() {
+    local n=${1,,} e re
+    for e in "${APP_CATALOG[@]}"; do
+        IFS='|' read -r re CAT_KEY CAT_URL CAT_PAGE CAT_NEEDS <<<"$e"
+        [[ $n =~ $re ]] && return 0
+    done
+    CAT_KEY="" CAT_URL="" CAT_PAGE="" CAT_NEEDS=""
+    return 1
+}
+
+gnu_arch() {
+    case $(dpkg --print-architecture 2>/dev/null) in
+        amd64) echo x86_64 ;;
+        arm64) echo aarch64 ;;
+        *)     uname -m ;;
+    esac
+}
+
 appimage_add() {  # scope user path
-    local scope=$1 u=$2 p=$3 archived=false sha=""
+    local scope=$1 u=$2 p=$3 archived=false sha="" store=""
     local size
     size=$(stat -c %s -- "$p" 2>/dev/null || echo 0)
-    if [[ -n $WITH_APPIMAGES ]]; then
+    catalog_lookup "${p##*/}"
+    case $APPIMAGE_MODE in
+        all)  store=1 ;;
+        auto) [[ -z $CAT_URL ]] && store=1 ;;
+    esac
+    if [[ -n $store ]]; then
         store_path "$p" && archived=true
         sha=$(sha256sum -- "$p" | cut -d' ' -f1)
     fi
-    APPIMAGES_JSON+=("$(json_obj scope "$scope" user "$u" path "$p" file "${p##*/}" size "=$size" sha256 "$sha" archived "=$archived")")
-    ok "$scope${u:+ $u}: $p ($(numfmt --to=iec "$size" 2>/dev/null || echo "$size"))"
+    CAPTURED_PATHS+=("$p")
+    APPIMAGES_JSON+=("$(json_obj scope "$scope" user "$u" path "$p" file "${p##*/}" size "=$size" \
+        sha256 "$sha" archived "=$archived" app "$CAT_KEY" download_url "$CAT_URL" page "$CAT_PAGE" \
+        needs "=$(json_str_array $CAT_NEEDS)")")
+    local how="listed"
+    [[ $archived == true ]] && how="stored"
+    [[ $archived != true && -n $CAT_URL ]] && how="re-downloadable"
+    ok "$scope${u:+ $u}: $p ($(numfmt --to=iec "$size" 2>/dev/null || echo "$size"), ${CAT_KEY:+$CAT_KEY, }$how)"
 }
 
 save_appimages() {
     section "AppImages"
     local p e u h found=0
-    # System
     while IFS= read -r -d '' p; do
         is_owned "$p" && continue
         is_appimage "$p" || continue
         appimage_add system "" "$p"; ((found++))
     done < <(find /opt /usr/local/bin /usr/local/share /Applications -maxdepth 3 -type f \
                 \( -iname '*.appimage' -o \( -perm -u+x -size +1M \) \) -print0 2>/dev/null)
-    # Users
     for e in "${SAVE_USERS[@]}"; do
         u=${e%%$'\t'*} h=${e#*$'\t'}
+        # non hidden directories (pCloud is usually ~/pcloud, AppImageLauncher uses ~/Applications)
+        # plus ~/.local/bin, ~/.local/opt and the Zen AppImage script folder
         while IFS= read -r -d '' p; do
             is_appimage "$p" || continue
             appimage_add user "$u" "$p"; ((found++))
         done < <(find "$h" -mindepth 1 -maxdepth 4 \
-                    \( -name '.*' ! -name '.local' -prune \) -o \
+                    \( -name '.*' ! -name '.local' ! -name '.appimage' ! -name '.appimages' -prune \) -o \
                     \( -path "$h/.local/share" -prune \) -o \
                     -type f \( -iname '*.appimage' -o \( -perm -u+x -size +1M \) \) -print0 2>/dev/null)
     done
     (( found )) || skip "no AppImage found"
-    [[ -z $WITH_APPIMAGES ]] && (( found )) && info "AppImage files are only listed (use --with-appimages to store them)"
+    case $APPIMAGE_MODE in
+        auto) (( found )) && info "AppImages that cannot be downloaded again automatically were stored (--appimages all|none to change)" ;;
+        none) (( found )) && info "AppImage files are only listed (--appimages auto|all to store them)" ;;
+    esac
 }
 
 #------------------------------------------------------------------------------
@@ -577,22 +643,32 @@ tarball_add() {  # scope user dir
     if [[ -f $ini ]]; then
         type=mozilla
         product=$(ini_get "$ini" App Name)
+        [[ ${product,,} == *zen* || ${d##*/} == zen ]] && product=Zen
         version=$(ini_get "$ini" App Version)
         channel=$(grep -oE 'app\.update\.channel"[[:space:]]*,[[:space:]]*"[^"]+' "$d/defaults/pref/channel-prefs.js" 2>/dev/null | sed -E 's/.*"//')
         [[ -n $channel ]] || channel=release
         lang=$(mozilla_lang "$d")
     fi
-    if [[ -n $WITH_OPT ]]; then
+    catalog_lookup "${d##*/}"
+    [[ $type == mozilla ]] && catalog_lookup "${product:-${d##*/}}"
+    local store=""
+    case $OPT_MODE in
+        all)  store=1 ;;
+        auto) [[ -n $CAT_KEY && $type != mozilla ]] && store=1 ;;   # known apps that cannot be downloaded again
+    esac
+    if [[ -n $store ]]; then
         store_path "$d" && archived=true
     fi
+    CAPTURED_PATHS+=("$d")
     local size
     size=$(du -sk -- "$d" 2>/dev/null | cut -f1)
     TARBALLS_JSON+=("$(json_obj scope "$scope" user "$u" path "$d" name "${d##*/}" type "$type" \
-        product "$product" version "$version" channel "$channel" lang "$lang" size_kb "=${size:-0}" archived "=$archived")")
+        product "$product" version "$version" channel "$channel" lang "$lang" size_kb "=${size:-0}" \
+        archived "=$archived" app "$CAT_KEY" page "$CAT_PAGE" needs "=$(json_str_array $CAT_NEEDS)")")
     if [[ $type == mozilla ]]; then
         ok "$scope${u:+ $u}: $d -> $product $version ($channel, $lang)"
     else
-        ok "$scope${u:+ $u}: $d (generic, $(( ${size:-0} / 1024 )) MB)"
+        ok "$scope${u:+ $u}: $d (${CAT_KEY:-generic}, $(( ${size:-0} / 1024 )) MB$([[ $archived == true ]] && echo ', stored'))"
     fi
 }
 
@@ -604,88 +680,119 @@ tarball_root() {
     printf '%s' "$d"
 }
 
+only_appimages() {  # dir: true if it holds nothing but AppImages (by name or by content)
+    local f any=""
+    while IFS= read -r -d '' f; do
+        [[ -d $f ]] && continue
+        [[ ${f,,} == *.appimage ]] || is_appimage "$f" || return 1
+        any=1
+    done < <(find "$1" -mindepth 1 -maxdepth 2 -print0 2>/dev/null)
+    [[ -n $any ]]
+}
+
 save_tarballs() {
     section "Applications installed from tarballs"
     local d e u h found=0 r
     local std_local=" bin etc games include lib lib64 libexec man sbin share src "
-    # System: /opt/* and non standard /usr/local/* not owned by any package
     for d in /opt/* /usr/local/*; do
         [[ -d $d && ! -L $d ]] || continue
         [[ $d == /usr/local/* && $std_local == *" ${d##*/} "* ]] && continue
         is_owned "$d" && continue
-        # skip directories that only contain AppImages
-        if ! find "$d" -mindepth 1 -maxdepth 2 ! -iname '*.appimage' -print -quit 2>/dev/null | grep -q .; then continue; fi
+        only_appimages "$d" && continue
         r=$(tarball_root "$d")
         tarball_add system "" "$r"; ((found++))
     done
-    # Users
     for e in "${SAVE_USERS[@]}"; do
         u=${e%%$'\t'*} h=${e#*$'\t'}
-        for d in "$h"/.local/opt/* "$h"/opt/* "$h"/Applications/* "$h"/apps/* "$h"/*; do
+        # ~/.tarball-installations is used by the official Zen installer
+        for d in "$h"/.tarball-installations/* "$h"/.local/opt/* "$h"/opt/* "$h"/Applications/* "$h"/apps/* "$h"/*; do
             [[ -d $d && ! -L $d ]] || continue
             case $d in
-                "$h"/.local/opt/*|"$h"/opt/*|"$h"/Applications/*|"$h"/apps/*)
-                    if ! find "$d" -mindepth 1 -maxdepth 2 ! -iname '*.appimage' -print -quit 2>/dev/null | grep -q .; then continue; fi
-                    ;;
-                *)  # plain home sub-directories: only Mozilla-like application trees
-                    [[ -f $d/application.ini ]] || continue ;;
+                "$h"/.tarball-installations/*|"$h"/.local/opt/*|"$h"/opt/*|"$h"/Applications/*|"$h"/apps/*)
+                    only_appimages "$d" && continue ;;
+                *)  # plain home sub-directories: Mozilla-like trees and known apps (e.g. ~/invoicex)
+                    [[ -f $d/application.ini ]] || catalog_lookup "${d##*/}" || continue ;;
             esac
             r=$(tarball_root "$d")
             tarball_add user "$u" "$r"; ((found++))
         done
     done
     (( found )) || skip "none found"
-    [[ -z $WITH_OPT ]] && (( found )) && info "Tarball applications are only listed (Mozilla ones are re-downloaded on restore; use --with-opt to store them)"
+    [[ $OPT_MODE != all ]] && (( found )) && info "Firefox, Thunderbird and Zen are downloaded again on restore; known apps (e.g. Invoicex) are stored; other folders are only listed (--with-opt to store them all)"
 }
 
 #------------------------------------------------------------------------------
-DESKTOP_JSON=() LINKS_JSON=() ICONS_JSON=()
+DESKTOP_JSON=() AUTOSTART_JSON=() LINKS_JSON=() ICONS_JSON=()
 
-desktop_add() {  # scope user file
-    local scope=$1 u=$2 f=$3 icon
+desktop_add() {  # scope user file [autostart]
+    local scope=$1 u=$2 f=$3 kind=${4:-} icon
     store_path "$f" || return
-    DESKTOP_JSON+=("$(json_obj scope "$scope" user "$u" path "$f")")
+    if [[ $kind == autostart ]]; then
+        AUTOSTART_JSON+=("$(json_obj scope "$scope" user "$u" path "$f")")
+    else
+        DESKTOP_JSON+=("$(json_obj scope "$scope" user "$u" path "$f")")
+    fi
     icon=$(grep -m1 '^Icon=' "$f" 2>/dev/null | cut -d= -f2-)
     if [[ $icon == /* && -f $icon ]] && ! is_owned "$icon"; then
-        local sz
+        local sz c
         sz=$(stat -c %s -- "$icon" 2>/dev/null || echo 0)
-        if (( sz < 5242880 )); then
-            # icons inside stored/re-downloaded application trees are restored with them
-            store_path "$icon" && ICONS_JSON+=("$(json_obj scope "$scope" user "$u" path "$icon")")
-        fi
+        # icons inside the application trees are restored with them
+        for c in "${CAPTURED_PATHS[@]}"; do [[ $icon == "$c"/* ]] && return; done
+        (( sz < 5242880 )) && store_path "$icon" && ICONS_JSON+=("$(json_obj scope "$scope" user "$u" path "$icon")")
     fi
 }
 
 link_add() {  # scope user link
     local scope=$1 u=$2 l=$3
-    LINKS_JSON+=("$(json_obj scope "$scope" user "$u" path "$l" target "$(readlink -- "$l")")")
+    LINKS_JSON+=("$(json_obj scope "$scope" user "$u" type link path "$l" target "$(readlink -- "$l")")")
+}
+
+# Small launcher scripts (e.g. ~/.local/bin/zen) that start a captured application
+script_add() {  # scope user file
+    local scope=$1 u=$2 f=$3 c
+    [[ $(stat -c %s -- "$f" 2>/dev/null || echo 99999) -lt 16384 ]] || return 1
+    grep -Iq . "$f" 2>/dev/null || return 1
+    for c in "${CAPTURED_PATHS[@]}"; do
+        if grep -qF -- "$c" "$f"; then
+            store_path "$f" || return 1
+            LINKS_JSON+=("$(json_obj scope "$scope" user "$u" type script path "$f" target "")")
+            return 0
+        fi
+    done
+    return 1
 }
 
 save_desktop_files() {
-    section "Menu entries (.desktop) and launcher links"
-    local f e u h n=0 nl=0
+    section "Menu entries, autostart entries and launchers"
+    local f e u h n=0 na=0 nl=0
     while IFS= read -r f; do
         desktop_add system "" "$f"; ((n++))
     done < <(printf '%s\n' /usr/share/applications/*.desktop | filter_unowned | grep -v '^$')
     for f in /usr/local/share/applications/*.desktop; do
         desktop_add system "" "$f"; ((n++))
     done
+    while IFS= read -r f; do
+        desktop_add system "" "$f" autostart; ((na++))
+    done < <(printf '%s\n' /etc/xdg/autostart/*.desktop | filter_unowned | grep -v '^$')
     for f in /usr/local/bin/*; do
-        [[ -L $f ]] || continue
         is_owned "$f" && continue
-        link_add system "" "$f"; ((nl++))
+        if [[ -L $f ]]; then link_add system "" "$f"; ((nl++))
+        elif [[ -f $f ]]; then script_add system "" "$f" && ((nl++)); fi
     done
     for e in "${SAVE_USERS[@]}"; do
         u=${e%%$'\t'*} h=${e#*$'\t'}
         while IFS= read -r -d '' f; do
             desktop_add user "$u" "$f"; ((n++))
         done < <(find "$h/.local/share/applications" -type f -name '*.desktop' -print0 2>/dev/null)
+        for f in "$h"/.config/autostart/*.desktop; do
+            desktop_add user "$u" "$f" autostart; ((na++))
+        done
         for f in "$h"/.local/bin/* "$h"/bin/*; do
-            [[ -L $f ]] || continue
-            link_add user "$u" "$f"; ((nl++))
+            if [[ -L $f ]]; then link_add user "$u" "$f"; ((nl++))
+            elif [[ -f $f ]]; then script_add user "$u" "$f" && ((nl++)); fi
         done
     done
-    ok "$n menu entr$( ((n==1)) && echo y || echo ies), $nl launcher link(s), ${#ICONS_JSON[@]} icon(s)"
+    ok "$n menu entr$( ((n==1)) && echo y || echo ies), $na autostart entr$( ((na==1)) && echo y || echo ies), $nl launcher(s), ${#ICONS_JSON[@]} icon(s)"
 }
 
 #------------------------------------------------------------------------------
@@ -700,8 +807,8 @@ write_manifest() {
         printf '  "created": %s,\n' "$(json_str "$created")"
         printf '  "host": %s,\n' "$(json_str "$(hostname -f 2>/dev/null || hostname)")"
         printf '  "saved_as_root": %s,\n' "$(is_root && echo true || echo false)"
-        printf '  "options": %s,\n' "$(json_obj with_appimages "=$([[ -n $WITH_APPIMAGES ]] && echo true || echo false)" \
-                                               with_opt "=$([[ -n $WITH_OPT ]] && echo true || echo false)" \
+        printf '  "options": %s,\n' "$(json_obj appimages "$APPIMAGE_MODE" \
+                                               opt "$OPT_MODE" \
                                                with_debs "=$([[ -n $WITH_DEBS ]] && echo true || echo false)" \
                                                with_profiles "=false")"
         printf '  "system": %s,\n' "$SYSTEM_JSON"
@@ -719,6 +826,7 @@ write_manifest() {
         printf '  "appimages": %s,\n' "$(json_array "${APPIMAGES_JSON[@]}")"
         printf '  "tarballs": %s,\n' "$(json_array "${TARBALLS_JSON[@]}")"
         printf '  "desktop_files": %s,\n' "$(json_array "${DESKTOP_JSON[@]}")"
+        printf '  "autostart": %s,\n' "$(json_array "${AUTOSTART_JSON[@]}")"
         printf '  "icons": %s,\n' "$(json_array "${ICONS_JSON[@]}")"
         printf '  "links": %s,\n' "$(json_array "${LINKS_JSON[@]}")"
         printf '  "profiles": []\n'
@@ -777,9 +885,9 @@ print_summary() {
       "  APT     : \(.apt.installed | length) installed, \([.apt.installed[] | select(.manual)] | length) manual, \([.apt.installed[] | select(.local)] | length) local, \([.apt.files[] | select(.role=="source")] | length) source file(s), \([.apt.files[] | select(.role=="keyring")] | length) key(s)",
       "  Flatpak : \([.flatpak.refs[] | select(.kind=="app")] | length) app(s), \(.flatpak.remotes | length) remote(s)",
       "  Snap    : \(.snap | length)",
-      "  AppImage: \(.appimages | length) (\([.appimages[] | select(.archived)] | length) stored)",
+      "  AppImage: \(.appimages | length) (\([.appimages[] | select(.archived)] | length) stored)" + (if (.appimages | length) > 0 then ": " + ([.appimages[] | (.app // "" | if . == "" then null else . end) // .file] | join(", ")) else "" end),
       "  Tarballs: \(.tarballs | length) (" + ([.tarballs[] | (.product | if . == "" then null else . end) // .name] | join(", ")) + ")",
-      "  Menu    : \(.desktop_files | length) .desktop, \(.links | length) link(s)"
+      "  Menu    : \(.desktop_files | length) .desktop, \((.autostart // []) | length) autostart, \(.links | length) launcher(s)"
     ' "$MANIFEST"
 }
 
@@ -833,7 +941,10 @@ Options:
   -n, --dry-run           Show what would be done, change nothing
       --map OLD:NEW       Restore the items of user OLD for user NEW (repeatable)
       --lang CODE         Language for re-downloaded Mozilla apps (e.g. it, en-US)
-      --prefer-stored     Use the stored copy of Mozilla apps instead of downloading
+      --prefer-stored     Use the stored copy of Firefox/Thunderbird/Zen instead of downloading
+      --to-system         Install the per-user items for all users: tarball apps in
+                          /opt, AppImages in /opt/AppImages, menu entries in
+                          /usr/local/share/applications, Flatpaks with --system
       --no-tui            Plain questions instead of whiptail checklists
   -h, --help              This help
 EOF
@@ -882,7 +993,7 @@ map_path() {  # path user
 
 # Can we act on an item of this scope/user?
 scope_ok() {  # scope user
-    if [[ $1 == system ]]; then is_root; else user_ok "$2"; fi
+    if [[ $1 == system || -n $TO_SYSTEM ]]; then is_root; else user_ok "$2"; fi
 }
 
 # mkdir_p DIR [USER]: create DIR; inside a user's home it is created as that user
@@ -897,8 +1008,10 @@ mkdir_p() {
     fi
 }
 
-fix_owner() {  # path user (recursive)
-    [[ -n $2 ]] && is_root && run chown -R "${U_NEW[$2]}:" "$1"
+fix_owner() {  # path [user]: give it to the user, or to root for system-wide items
+    is_root || return 0
+    if [[ -n ${2:-} ]]; then run chown -R "${U_NEW[$2]}:" "$1"
+    else run chown -R root:root "$1"; fi
 }
 
 backup_file() {
@@ -1053,8 +1166,69 @@ restore_apt() {
 }
 
 #------------------------------------------------------------------------------
+# Per-user items installed system-wide (restore --to-system, and the ISO)
+#------------------------------------------------------------------------------
+TO_SYSTEM=""
+
+# owner_of SCOPE USER: user that must own a restored item ("" = root, system-wide)
+owner_of() { [[ $1 == user && -z $TO_SYSTEM ]] && printf '%s' "$2"; return 0; }
+
+# sys_target KIND PATH: system-wide location for an item that was in a user's home
+sys_target() {
+    local f=${2##*/}
+    case $1 in
+        tarball)      echo "/opt/$f" ;;
+        appimage)     echo "/opt/AppImages/$f" ;;
+        icon)         echo "/usr/local/share/$PROG/icons/$f" ;;
+        desktop)      echo "/usr/local/share/applications/$f" ;;
+        autostart)    echo "/etc/xdg/autostart/$f" ;;
+        link|script)  echo "/usr/local/bin/$f" ;;
+    esac
+}
+
+# target_for KIND SCOPE USER PATH: where an item goes on this machine
+target_for() {
+    if [[ $2 == user && -n $TO_SYSTEM ]]; then sys_target "$1" "$4"; else map_path "$4" "$3"; fi
+}
+
+# RELOC_SEDS: sed expressions that move every per-user application to its
+# system-wide place (longest paths first)
+build_relocations() {
+    RELOC_SEDS=()
+    local kind p
+    while IFS=$'\t' read -r _ kind p; do
+        RELOC_SEDS+=(-e "s|$p|$(sys_target "$kind" "$p")|g")
+    done < <(jrows '(.tarballs[] | select(.scope == "user") | ["tarball", .path]),
+                    (.appimages[] | select(.scope == "user") | ["appimage", .path]),
+                    ((.icons // [])[] | select(.scope == "user") | ["icon", .path])' |
+             while IFS=$US read -r kind p; do printf '%s\t%s\t%s\n' "${#p}" "$kind" "$p"; done | sort -rn)
+}
+relocate_text() { if (( ${#RELOC_SEDS[@]} )); then sed "${RELOC_SEDS[@]}"; else cat; fi; }
+
+has_candidate() { LC_ALL=C apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]'; }
+
+# Install the APT packages an application needs (e.g. Java for Invoicex)
+NEEDS=()
+ensure_needs() {
+    is_root || return 0
+    (( ${#NEEDS[@]} )) || return 0
+    local p todo_pkgs=()
+    for p in $(printf '%s\n' "${NEEDS[@]}" | sort -u); do
+        dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii' && continue
+        if has_candidate "$p"; then todo_pkgs+=("$p")
+        elif [[ $p == libfuse2t64 ]] && has_candidate libfuse2; then
+            dpkg-query -W -f='${db:Status-Abbrev}' libfuse2 2>/dev/null | grep -q '^ii' || todo_pkgs+=(libfuse2)
+        fi
+    done
+    NEEDS=()
+    (( ${#todo_pkgs[@]} )) || return 0
+    info "Packages needed by the applications: ${todo_pkgs[*]}"
+    run apt-get install -y "${todo_pkgs[@]}" || todo "APT: could not install ${todo_pkgs[*]} (needed by restored applications)"
+}
+
+#------------------------------------------------------------------------------
 restore_flatpak() {
-    section "Flatpak"
+    section "Flatpak${TO_SYSTEM:+ (per-user apps installed system-wide)}"
     local nrefs
     nrefs=$(jqm '.flatpak.refs | length')
     (( nrefs )) || { skip "nothing to restore"; return; }
@@ -1067,49 +1241,51 @@ restore_flatpak() {
         fi
     fi
 
+    local ts=false
+    [[ -n $TO_SYSTEM ]] && ts=true
+    local eff='if '"$ts"' and .scope == "user" then .scope = "system" | .user = "" else . end'
+
     local scope u name url key
     local -a fp
     while IFS=$US read -r scope u name url key; do
         scope_ok "$scope" "$u" || { skip "remote $name ($scope${u:+ $u}): not applicable"; continue; }
         fp=(flatpak)
         [[ $scope == user ]] && fp=(as_user "${U_NEW[$u]}" "${U_NEWHOME[$u]}" flatpak)
-        if [[ -n $DRY_RUN ]] || ! "${fp[@]}" remotes "--$scope" --columns=name 2>/dev/null | grep -qx -- "$name"; then
-            local args=(remote-add --if-not-exists "--$scope")
-            if [[ $url == https://dl.flathub.org/repo* ]]; then
-                args+=("$name" "https://dl.flathub.org/repo/flathub.flatpakrepo")
-            elif [[ $url == https://dl.flathub.org/beta-repo* ]]; then
-                args+=("$name" "https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo")
-            elif [[ -n $key && -f $SNAP/$key ]]; then
-                local k=$WORK/fpkey-$name.gpg
-                cp "$SNAP/$key" "$k"; chmod 644 "$k"
-                args+=("--gpg-import=$k" "$name" "$url")
-            else
-                args+=("$name" "$url")
-            fi
-            if run "${fp[@]}" "${args[@]}"; then ok "remote $name ($scope${u:+ ${U_NEW[$u]}})"
-            else todo "Flatpak: could not add remote $name ($url) for $scope${u:+ $u}"; fi
-        else
-            skip "remote $name ($scope${u:+ $u}) already present"
+        if [[ -z $DRY_RUN ]] && "${fp[@]}" remotes "--$scope" --columns=name 2>/dev/null | grep -qx -- "$name"; then
+            skip "remote $name ($scope${u:+ ${U_NEW[$u]}}) already present"; continue
         fi
-    done < <(jrows '.flatpak.remotes[] | [.scope, .user, .name, .url, .key_file]')
+        local args=(remote-add --if-not-exists "--$scope")
+        if [[ $url == https://dl.flathub.org/repo* ]]; then
+            args+=("$name" "https://dl.flathub.org/repo/flathub.flatpakrepo")
+        elif [[ $url == https://dl.flathub.org/beta-repo* ]]; then
+            args+=("$name" "https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo")
+        elif [[ -n $key && -f $SNAP/$key ]]; then
+            local k=$WORK/fpkey-$name.gpg
+            cp "$SNAP/$key" "$k"; chmod 644 "$k"
+            args+=("--gpg-import=$k" "$name" "$url")
+        else
+            args+=("$name" "$url")
+        fi
+        if run "${fp[@]}" "${args[@]}"; then ok "remote $name ($scope${u:+ ${U_NEW[$u]}})"
+        else todo "Flatpak: could not add remote $name ($url) for $scope${u:+ ${U_NEW[$u]}}"; fi
+    done < <(jrows "[.flatpak.remotes[] | $eff | [.scope, .user, .name, .url, .key_file]] | unique_by(.[0:3])[]")
 
-    # Install refs, grouped by installation + remote
     local group origin
     while IFS=$US read -r scope u origin; do
         scope_ok "$scope" "$u" || continue
         fp=(flatpak)
         [[ $scope == user ]] && fp=(as_user "${U_NEW[$u]}" "${U_NEWHOME[$u]}" flatpak)
         mapfile -t group < <(jqm --arg s "$scope" --arg u "$u" --arg o "$origin" \
-            '.flatpak.refs[] | select(.scope == $s and .user == $u and .origin == $o) | .ref')
+            "[.flatpak.refs[] | $eff | select(.scope == \$s and .user == \$u and .origin == \$o) | .ref] | unique[]")
         info "$scope${u:+ ${U_NEW[$u]}} from $origin: ${#group[@]} ref(s)"
         if ! run "${fp[@]}" install "--$scope" --noninteractive -y "$origin" "${group[@]}"; then
             local r
             for r in "${group[@]}"; do
                 "${fp[@]}" install "--$scope" --noninteractive -y "$origin" "$r" >/dev/null 2>&1 \
-                    || todo "Flatpak: could not install $r ($scope${u:+ $u})"
+                    || todo "Flatpak: could not install $r ($scope${u:+ ${U_NEW[$u]}})"
             done
         fi
-    done < <(jrows '[.flatpak.refs[] | [.scope, .user, .origin]] | unique[]')
+    done < <(jrows "[.flatpak.refs[] | $eff | [.scope, .user, .origin]] | unique[]")
 }
 
 #------------------------------------------------------------------------------
@@ -1132,80 +1308,92 @@ restore_snap() {
 }
 
 #------------------------------------------------------------------------------
+download() {  # url outfile
+    if have curl; then
+        if [[ -t 2 ]]; then curl -fL --retry 3 --progress-bar -o "$2" "$1"
+        else curl -fsSL --retry 3 -o "$2" "$1"; fi
+    elif have wget; then wget -q --show-progress -O "$2" "$1"
+    else warn "curl or wget is needed to download"; return 1; fi
+}
+
 restore_appimages() {
-    section "AppImages"
+    section "AppImages${TO_SYSTEM:+ (per-user ones installed in /opt/AppImages)}"
     (( $(jqm '.appimages | length') )) || { skip "nothing to restore"; return; }
-    local scope u path file archived target
-    while IFS=$US read -r scope u path file archived; do
+    local scope u path file archived app url page needs target own
+    while IFS=$US read -r scope u path file archived app url page needs; do
         scope_ok "$scope" "$u" || { skip "$path: not applicable"; continue; }
-        target=$(map_path "$path" "$u")
-        if [[ $archived != true ]]; then
-            [[ -e $target ]] && { skip "$target already present"; continue; }
-            todo "AppImage not stored in the snapshot, download it again: $target"
+        target=$(target_for appimage "$scope" "$u" "$path")
+        own=$(owner_of "$scope" "$u")
+        if [[ -e $target && -z $OVERWRITE ]]; then
+            if [[ $archived == true ]] && cmp -s -- "$SNAP/files$path" "$target"; then skip "$target (identical)"
+            else skip "$target exists (use --overwrite)"; fi
             continue
         fi
-        if [[ -e $target ]] && cmp -s -- "$SNAP/files$path" "$target"; then skip "$target (identical)"; continue; fi
-        if [[ -e $target && -z $OVERWRITE ]]; then skip "$target exists (use --overwrite)"; continue; fi
         [[ -e $target ]] && backup_file "$target"
-        mkdir_p "$(dirname "$target")" "$u"
-        run cp -p -- "$SNAP/files$path" "$target" && run chmod +x "$target"
-        fix_owner "$target" "$u"
-        ok "$target"
-    done < <(jrows '.appimages[] | [.scope, .user, .path, .file, .archived]')
+        mkdir_p "$(dirname "$target")" "$own"
+        if [[ $archived == true ]]; then
+            run cp -p -- "$SNAP/files$path" "$target" || { todo "Could not write $target"; continue; }
+        elif [[ -n $url ]]; then
+            url=${url//%ARCH%/$(gnu_arch)}
+            info "download $url"
+            run download "$url" "$target" || { todo "AppImage ${app:-$file}: download failed ($url)"; continue; }
+        else
+            todo "AppImage ${app:-$file} not stored in the snapshot: download it from ${page:-its web site} into $target"
+            continue
+        fi
+        run chmod 755 "$target"
+        fix_owner "$target" "$own"
+        [[ -n $needs ]] && read -ra _n <<<"$needs" && NEEDS+=("${_n[@]}")
+        ok "$target${app:+ ($app)}"
+    done < <(jrows '.appimages[] | [.scope, .user, .path, .file, .archived, .app, .download_url, .page, ((.needs // []) | join(" "))]')
+    ensure_needs
 }
 
 #------------------------------------------------------------------------------
-mozilla_product() {  # product channel -> download.mozilla.org product id
-    local p=${1,,} c=${2,,}
+# Gecko browsers/mail clients that can be downloaded again: Firefox, Thunderbird, Zen
+gecko_url() {  # product channel lang
+    local p=${1,,} c=${2,,} lang=$3 id os
     case $p in
+        zen)
+            echo "https://github.com/zen-browser/desktop/releases/latest/download/zen.linux-$(gnu_arch).tar.xz"
+            return 0 ;;
         firefox)
             case $c in
-                esr*)    echo firefox-esr-latest-ssl ;;
-                beta)    echo firefox-beta-latest-ssl ;;
-                aurora|*dev*) echo firefox-devedition-latest-ssl ;;
-                nightly) echo firefox-nightly-latest-ssl ;;
-                *)       echo firefox-latest-ssl ;;
+                esr*)    id=firefox-esr-latest-ssl ;;
+                beta)    id=firefox-beta-latest-ssl ;;
+                aurora|*dev*) id=firefox-devedition-latest-ssl ;;
+                nightly) id=firefox-nightly-latest-ssl ;;
+                *)       id=firefox-latest-ssl ;;
             esac ;;
         thunderbird)
             case $c in
-                esr*)    echo thunderbird-esr-latest-ssl ;;
-                beta)    echo thunderbird-beta-latest-ssl ;;
-                nightly) echo thunderbird-nightly-latest-ssl ;;
-                *)       echo thunderbird-latest-ssl ;;
+                esr*)    id=thunderbird-esr-latest-ssl ;;
+                beta)    id=thunderbird-beta-latest-ssl ;;
+                nightly) id=thunderbird-nightly-latest-ssl ;;
+                *)       id=thunderbird-latest-ssl ;;
             esac ;;
         *) return 1 ;;
     esac
-}
-
-mozilla_os() {
     case $(dpkg --print-architecture) in
-        amd64) echo linux64 ;;
-        arm64) echo linux64-aarch64 ;;
-        i386)  echo linux ;;
+        amd64) os=linux64 ;;
+        arm64) os=linux64-aarch64 ;;
+        i386)  os=linux ;;
         *)     return 1 ;;
     esac
+    echo "https://download.mozilla.org/?product=$id&os=$os&lang=$lang"
 }
 
-download() {  # url outfile
-    if have curl; then curl -fL --retry 3 --progress-bar -o "$2" "$1"
-    elif have wget; then wget -q --show-progress -O "$2" "$1"
-    else die "curl or wget is needed to download"; fi
-}
-
-# fetch_mozilla PRODUCT CHANNEL LANG DESTDIR -> extracted tree moved to DESTDIR
-fetch_mozilla() {
-    local product=$1 channel=$2 lang=$3 dest=$4 id os url tmp top
-    id=$(mozilla_product "$product" "$channel") || return 1
-    os=$(mozilla_os) || { warn "No Mozilla build for $(dpkg --print-architecture)"; return 1; }
-    url="https://download.mozilla.org/?product=$id&os=$os&lang=$lang"
+# fetch_gecko PRODUCT CHANNEL LANG DESTDIR: download, extract, move the tree to DESTDIR
+fetch_gecko() {
+    local product=$1 channel=$2 lang=$3 dest=$4 url tmp top
+    url=$(gecko_url "$product" "$channel" "$lang") || return 1
     info "download $url"
     [[ -n $DRY_RUN ]] && { run tar -xf "<download>" -C "$(dirname "$dest")"; return 0; }
-    tmp=$(mktemp -d "$WORK/moz.XXXX")
+    tmp=$(mktemp -d "$WORK/gecko.XXXX")
     if ! download "$url" "$tmp/pkg"; then
-        if [[ $id == *esr* ]]; then
+        if [[ $url == *-esr-latest* ]]; then
             warn "ESR download failed, trying the release channel"
-            id=${id/-esr/}
-            download "https://download.mozilla.org/?product=$id&os=$os&lang=$lang" "$tmp/pkg" || return 1
+            download "${url/-esr-latest/-latest}" "$tmp/pkg" || return 1
         else
             return 1
         fi
@@ -1220,81 +1408,115 @@ fetch_mozilla() {
 }
 
 restore_tarballs() {
-    section "Applications from tarballs"
+    section "Applications from tarballs${TO_SYSTEM:+ (per-user ones installed in /opt)}"
     (( $(jqm '.tarballs | length') )) || { skip "nothing to restore"; return; }
-    local scope u path type product channel lang archived target
-    while IFS=$US read -r scope u path type product channel lang archived; do
+    local scope u path type product channel lang archived app page needs target own
+    while IFS=$US read -r scope u path type product channel lang archived app page needs; do
         scope_ok "$scope" "$u" || { skip "$path: not applicable"; continue; }
-        target=$(map_path "$path" "$u")
+        target=$(target_for tarball "$scope" "$u" "$path")
+        own=$(owner_of "$scope" "$u")
         if [[ -e $target && -z $OVERWRITE ]]; then skip "$target already present"; continue; fi
         [[ -n $LANG_OVERRIDE ]] && lang=$LANG_OVERRIDE
         local done_=""
-        if [[ $type == mozilla && -z $PREFER_STORED ]] || [[ $type == mozilla && $archived != true ]]; then
-            if [[ -e $target ]]; then
-                backup_file "$target"; run rm -rf -- "$target"
-            fi
-            mkdir_p "$(dirname "$target")" "$u"
-            if fetch_mozilla "$product" "$channel" "$lang" "$target"; then
-                done_=1; ok "$product ($channel, $lang) -> $target"
+        if [[ $type == mozilla ]] && { [[ -z $PREFER_STORED ]] || [[ $archived != true ]]; } && gecko_url "$product" "$channel" "$lang" >/dev/null; then
+            [[ -e $target ]] && { backup_file "$target"; run rm -rf -- "$target"; }
+            mkdir_p "$(dirname "$target")" "$own"
+            if fetch_gecko "$product" "$channel" "$lang" "$target"; then
+                done_=1; ok "$product ($channel${lang:+, $lang}) -> $target"
             else
                 warn "Download of $product failed"
             fi
         fi
         if [[ -z $done_ && $archived == true ]]; then
             [[ -e $target ]] && { backup_file "$target"; run rm -rf -- "$target"; }
-            mkdir_p "$(dirname "$target")" "$u"
-            run cp -a -- "$SNAP/files$path" "$target" && done_=1 && ok "$target (stored copy)"
+            mkdir_p "$(dirname "$target")" "$own"
+            run cp -a -- "$SNAP/files$path" "$target" && done_=1 && ok "$target${app:+ ($app)} (stored copy)"
         fi
         if [[ -n $done_ ]]; then
-            fix_owner "$target" "$u"
+            fix_owner "$target" "$own"
+            if [[ -n $TO_SYSTEM && $scope == user && $archived == true && -z $DRY_RUN ]]; then
+                # stored copies may contain launch scripts with the old home path
+                grep -rlIF -- "$path" "$target" 2>/dev/null | while IFS= read -r f; do
+                    sed -i "s|$path|$target|g" "$f"
+                done
+            fi
+            [[ -n $needs ]] && read -ra _n <<<"$needs" && NEEDS+=("${_n[@]}")
         else
-            todo "Tarball application not restored, install it by hand: $target${product:+ ($product)}"
+            todo "Tarball application not restored, install it by hand: $target${product:+ ($product)}${page:+ - $page}"
         fi
-    done < <(jrows '.tarballs[] | [.scope, .user, .path, .type, .product, .channel, .lang, .archived]')
+    done < <(jrows '.tarballs[] | [.scope, .user, .path, .type, .product, .channel, .lang, .archived, .app, .page, ((.needs // []) | join(" "))]')
+    ensure_needs
 }
 
 #------------------------------------------------------------------------------
-restore_file_mapped() {  # src target user  (rewrites the old home inside text files)
-    local src=$1 target=$2 u=$3
+# restore_file SRC TARGET SCOPE USER [MODE]: copy a small text/icon file,
+# rewriting the paths inside text files (home mapping or system relocation)
+restore_file() {
+    local src=$1 target=$2 scope=$3 u=$4 mode=${5:-} own tmp
+    own=$(owner_of "$scope" "$u")
+    tmp=$WORK/restore-file.tmp
+    cp -p -- "$src" "$tmp"
+    if [[ $scope == user ]] && grep -Iq . "$tmp"; then
+        if [[ -n $TO_SYSTEM ]]; then
+            relocate_text < "$src" > "$tmp"
+        elif [[ -n ${U_OLDHOME[$u]:-} && ${U_OLDHOME[$u]} != "${U_NEWHOME[$u]}" ]]; then
+            sed "s|${U_OLDHOME[$u]}/|${U_NEWHOME[$u]}/|g" "$src" > "$tmp"
+        fi
+    fi
     if [[ -e $target ]]; then
-        cmp -s -- "$src" "$target" && { skip "$target (identical)"; return; }
+        cmp -s -- "$tmp" "$target" && { skip "$target (identical)"; return; }
         [[ -z $OVERWRITE ]] && { skip "$target exists (use --overwrite)"; return; }
         backup_file "$target"
     fi
-    mkdir_p "$(dirname "$target")" "$u"
-    run cp -p -- "$src" "$target" || { todo "Could not write $target"; return; }
-    if [[ -n $u && ${U_OLDHOME[$u]} != "${U_NEWHOME[$u]}" ]] && grep -Iq . "$src"; then
-        run sed -i "s|${U_OLDHOME[$u]}/|${U_NEWHOME[$u]}/|g" "$target"
-    fi
-    fix_owner "$target" "$u"
+    mkdir_p "$(dirname "$target")" "$own"
+    run cp -- "$tmp" "$target" || { todo "Could not write $target"; return; }
+    [[ -n $mode ]] && run chmod "$mode" "$target"
+    fix_owner "$target" "$own"
     ok "$target"
+    if [[ $scope == user && -n $TO_SYSTEM ]] && grep -q '/home/' "$tmp" 2>/dev/null; then
+        todo "$target still refers to a home directory: check it"
+    fi
 }
 
 restore_desktop() {
-    section "Menu entries, icons and launcher links"
-    local scope u path target
-    while IFS=$US read -r scope u path; do
+    section "Menu entries, autostart entries, icons and launchers"
+    local kind scope u path target
+    while IFS=$US read -r kind scope u path; do
         scope_ok "$scope" "$u" || continue
         [[ -f $SNAP/files$path ]] || continue
-        restore_file_mapped "$SNAP/files$path" "$(map_path "$path" "$u")" "$u"
-    done < <(jrows '(.icons[], .desktop_files[]) | [.scope, .user, .path]')
+        target=$(target_for "$kind" "$scope" "$u" "$path")
+        restore_file "$SNAP/files$path" "$target" "$scope" "$u"
+    done < <(jrows '((.icons // [])[] | ["icon"] + [.scope, .user, .path]),
+                    (.desktop_files[] | ["desktop"] + [.scope, .user, .path]),
+                    ((.autostart // [])[] | ["autostart"] + [.scope, .user, .path])')
 
-    local tgt t
-    while IFS=$US read -r scope u path tgt; do
+    local type tgt t own
+    while IFS=$US read -r type scope u path tgt; do
         scope_ok "$scope" "$u" || continue
-        target=$(map_path "$path" "$u")
-        t=$(map_path "$tgt" "$u")
+        [[ -n $type ]] || type="link"
+        target=$(target_for "$type" "$scope" "$u" "$path")
+        if [[ $type == script ]]; then
+            [[ -f $SNAP/files$path ]] && restore_file "$SNAP/files$path" "$target" "$scope" "$u" 755
+            continue
+        fi
         if [[ -e $target || -L $target ]]; then skip "$target already present"; continue; fi
+        if [[ $scope == user && -n $TO_SYSTEM ]]; then
+            t=$(relocate_text <<<"$tgt")
+            [[ $t == /home/* ]] && { skip "link $path -> $tgt (points into a home)"; continue; }
+        else
+            t=$(map_path "$tgt" "$u")
+        fi
         local resolved=$t
         [[ $t != /* ]] && resolved=$(dirname "$target")/$t
         if [[ ! -e $resolved && -z $DRY_RUN ]]; then
             todo "Link $target -> $t not created: target missing"
             continue
         fi
-        mkdir_p "$(dirname "$target")" "$u"
+        own=$(owner_of "$scope" "$u")
+        mkdir_p "$(dirname "$target")" "$own"
         run ln -s -- "$t" "$target" && ok "$target -> $t"
-        [[ -n $u ]] && is_root && run chown -h "${U_NEW[$u]}:" "$target"
-    done < <(jrows '.links[] | [.scope, .user, .path, .target]')
+        [[ -n $own ]] && is_root && run chown -h "${U_NEW[$own]}:" "$target"
+    done < <(jrows '.links[] | [.type, .scope, .user, .path, .target]')
 
     if is_root && have update-desktop-database; then
         run update-desktop-database -q 2>/dev/null || true
@@ -1315,6 +1537,7 @@ cmd_restore() {
             --map)        [[ $2 == *:* ]] || die "--map expects OLD:NEW"; USER_MAP[${2%%:*}]=${2#*:}; shift ;;
             --lang)       LANG_OVERRIDE=$2; shift ;;
             --prefer-stored) PREFER_STORED=1 ;;
+            --to-system)  TO_SYSTEM=1 ;;
             --no-tui)     NO_TUI=1 ;;
             -h|--help)    usage_restore; exit 0 ;;
             -*) die "restore: unknown option: $1" ;;
@@ -1340,8 +1563,14 @@ cmd_restore() {
     print_summary
     section "Restore on $(os_val PRETTY_NAME)${DRY_RUN:+  [DRY RUN]}"
     info "Sections: $SECTIONS"
-    is_root || warn "Not running as root: only the per-user items of $(id -un) can be restored."
-    setup_user_map
+    if [[ -n $TO_SYSTEM ]]; then
+        is_root || die "--to-system needs root"
+        info "Per-user items are installed system-wide (/opt, /opt/AppImages, /usr/local, Flatpak --system)"
+        build_relocations
+    else
+        is_root || warn "Not running as root: only the per-user items of $(id -un) can be restored."
+        setup_user_map
+    fi
 
     want repos     && restore_repos
     want apt       && restore_apt
@@ -1529,67 +1758,98 @@ cmd_iso() {
         ((n++)); ok "squashfs$path"
     done < <(jrows '(.apt.files | map(select(.role == "source")) + map(select(.role != "source")))[] | [.path, .role, .owned]')
 
-    # --- relocation map for user items (everything becomes system-wide) ----
-    local -a SEDS=()
-    reloc() { SEDS+=(-e "s|$1|$2|g"); }
+    # --- everything becomes system-wide in the ISO -----------------------------
+    TO_SYSTEM=1
+    build_relocations
+    local -a ISO_NEEDS=()
 
     # --- tarball applications ----------------------------------------------
-    local scope u type product channel lang archived target
-    while IFS=$US read -r scope u path type product channel lang archived; do
-        if [[ $scope == system ]]; then target=$path; else target=/opt/${path##*/}; reloc "$path" "$target"; fi
+    local scope u type product channel lang archived target app page needs
+    while IFS=$US read -r scope u path type product channel lang archived app page needs; do
+        target=$(target_for tarball "$scope" "$u" "$path")
         [[ -n $LANG_OVERRIDE ]] && lang=$LANG_OVERRIDE
         if [[ -e $SQ$target ]]; then skip "$target already in the template"; continue; fi
-        if [[ $type == mozilla && -z $no_dl ]] && fetch_mozilla "$product" "$channel" "$lang" "$SQ$target"; then
-            ok "$product ($channel, $lang) -> squashfs$target"
+        if [[ $type == mozilla && -z $no_dl ]] && gecko_url "$product" "$channel" "$lang" >/dev/null \
+           && fetch_gecko "$product" "$channel" "$lang" "$SQ$target"; then
+            ok "$product ($channel${lang:+, $lang}) -> squashfs$target"
         elif [[ $archived == true ]]; then
             mkdir -p "$(dirname "$SQ$target")"
-            cp -a "$SNAP/files$path" "$SQ$target" && ok "squashfs$target (stored copy)"
+            cp -a "$SNAP/files$path" "$SQ$target" && ok "squashfs$target${app:+ ($app)} (stored copy)"
+            [[ $path != "$target" ]] && grep -rlIF -- "$path" "$SQ$target" 2>/dev/null | while IFS= read -r f; do
+                sed -i "s|$path|$target|g" "$f"
+            done
         else
-            todo "ISO: tarball application not included: $path${product:+ ($product)}"
+            todo "ISO: tarball application not included: $path${product:+ ($product)}${page:+ - $page}"
+            continue
         fi
-    done < <(jrows '.tarballs[] | [.scope, .user, .path, .type, .product, .channel, .lang, .archived]')
+        [[ -n $needs ]] && read -ra _n <<<"$needs" && ISO_NEEDS+=("${_n[@]}")
+    done < <(jrows '.tarballs[] | [.scope, .user, .path, .type, .product, .channel, .lang, .archived, .app, .page, ((.needs // []) | join(" "))]')
 
     # --- AppImages -------------------------------------------------------------
-    local file
-    while IFS=$US read -r scope u path file archived; do
-        if [[ $scope == system ]]; then target=$path; else target=/opt/AppImages/$file; reloc "$path" "$target"; fi
+    local file url
+    while IFS=$US read -r scope u path file archived app url page needs; do
+        target=$(target_for appimage "$scope" "$u" "$path")
         if [[ $archived == true ]]; then
-            install -D -m 755 "$SNAP/files$path" "$SQ$target" && ok "squashfs$target"
+            install -D -m 755 "$SNAP/files$path" "$SQ$target" && ok "squashfs$target${app:+ ($app)}"
+        elif [[ -n $url && -z $no_dl ]]; then
+            url=${url//%ARCH%/$(gnu_arch)}
+            mkdir -p "$(dirname "$SQ$target")"
+            info "download $url"
+            if download "$url" "$SQ$target"; then chmod 755 "$SQ$target"; ok "squashfs$target ($app, downloaded)"
+            else rm -f "$SQ$target"; todo "ISO: AppImage ${app:-$file} download failed ($url)"; continue; fi
         else
-            todo "ISO: AppImage not stored in the snapshot, not included: $path"
+            todo "ISO: AppImage ${app:-$file} not stored in the snapshot, not included${page:+ - $page}"
+            continue
         fi
-    done < <(jrows '.appimages[] | [.scope, .user, .path, .file, .archived]')
+        [[ -n $needs ]] && read -ra _n <<<"$needs" && ISO_NEEDS+=("${_n[@]}")
+    done < <(jrows '.appimages[] | [.scope, .user, .path, .file, .archived, .app, .download_url, .page, ((.needs // []) | join(" "))]')
 
-    # --- icons, menu entries, links -------------------------------------------
-    while IFS=$US read -r scope u path; do
-        [[ -f $SNAP/files$path ]] || continue
-        if [[ $scope == system ]]; then target=$path
-        else target=/usr/local/share/$PROG/icons/${path##*/}; reloc "$path" "$target"; fi
-        install -D -m 644 "$SNAP/files$path" "$SQ$target"
-    done < <(jrows '.icons[] | [.scope, .user, .path]')
+    # packages needed by the applications (e.g. default-jre for Invoicex)
+    if (( ${#ISO_NEEDS[@]} )); then
+        local need added_needs=()
+        for need in $(printf '%s\n' "${ISO_NEEDS[@]}" | sort -u); do
+            grep -qxF -- "$need" "$d/base.txt" "$d/add.txt" && continue
+            echo "$need" >> "$F/package.list"; added_needs+=("$need")
+        done
+        (( ${#added_needs[@]} )) && ok "package.list: ${added_needs[*]} (needed by the applications)"
+    fi
 
-    while IFS=$US read -r scope u path; do
+    # --- icons, menu entries, autostart, launchers ------------------------------
+    local kind tmpf=$WORK/iso-file.tmp
+    while IFS=$US read -r kind scope u path; do
         [[ -f $SNAP/files$path ]] || continue
-        if [[ $scope == system ]]; then target=$path
-        else target=/usr/local/share/applications/${path##*/}; fi
-        install -D -m 644 "$SNAP/files$path" "$SQ$target"
-        (( ${#SEDS[@]} )) && sed -i "${SEDS[@]}" "$SQ$target"
-        if [[ $scope == user ]] && grep -q "$(jqm --arg u "$u" '.users[] | select(.name == $u) | .home')/" "$SQ$target"; then
-            todo "ISO: $target still refers to the home of $u: check it"
+        target=$(target_for "$kind" "$scope" "$u" "$path")
+        if [[ $scope == user ]] && grep -Iq . "$SNAP/files$path"; then
+            relocate_text < "$SNAP/files$path" > "$tmpf"
+        else
+            cp "$SNAP/files$path" "$tmpf"
         fi
-        ok "squashfs$target"
-    done < <(jrows '.desktop_files[] | [.scope, .user, .path]')
+        install -D -m 644 "$tmpf" "$SQ$target"
+        [[ $kind != icon ]] && ok "squashfs$target"
+        if [[ $scope == user && $kind != icon ]] && grep -q '/home/' "$tmpf"; then
+            todo "ISO: $target still refers to a home directory: check it"
+        fi
+    done < <(jrows '((.icons // [])[] | ["icon"] + [.scope, .user, .path]),
+                    (.desktop_files[] | ["desktop"] + [.scope, .user, .path]),
+                    ((.autostart // [])[] | ["autostart"] + [.scope, .user, .path])')
 
-    local tgt
-    while IFS=$US read -r scope u path tgt; do
-        if [[ $scope == system ]]; then target=$path; else target=/usr/local/bin/${path##*/}; fi
-        local t=$tgt
-        (( ${#SEDS[@]} )) && t=$(sed "${SEDS[@]}" <<<"$tgt")
-        if [[ $scope == user && $t == /home/* ]]; then skip "link $path -> $tgt (points into a home)"; continue; fi
+    local ltype tgt
+    while IFS=$US read -r ltype scope u path tgt; do
+        [[ -n $ltype ]] || ltype="link"
+        target=$(target_for "$ltype" "$scope" "$u" "$path")
         [[ -e $SQ$target || -L $SQ$target ]] && continue
+        if [[ $ltype == script ]]; then
+            [[ -f $SNAP/files$path ]] || continue
+            relocate_text < "$SNAP/files$path" > "$tmpf"
+            install -D -m 755 "$tmpf" "$SQ$target" && ok "squashfs$target (launcher script)"
+            continue
+        fi
+        local t=$tgt
+        [[ $scope == user ]] && t=$(relocate_text <<<"$tgt")
+        if [[ $t == /home/* ]]; then skip "link $path -> $tgt (points into a home)"; continue; fi
         mkdir -p "$(dirname "$SQ$target")"
         ln -s "$t" "$SQ$target" && ok "squashfs$target -> $t"
-    done < <(jrows '.links[] | [.scope, .user, .path, .target]')
+    done < <(jrows '.links[] | [.type, .scope, .user, .path, .target]')
 
     # --- Flatpak: installed by a one-shot job at boot -------------------------
     if (( $(jqm '.flatpak.refs | length') )); then
@@ -1701,6 +1961,195 @@ EOF
 }
 
 #==============================================================================
+#  DIFF (programs added / removed, by installation channel)
+#==============================================================================
+usage_diff() {
+    cat <<EOF2
+Usage: $ME diff OLD [NEW] [options]
+
+List the programs added and/or removed between OLD and NEW, with their
+installation channel (apt, flatpak, snap, appimage, tarball) and the APT
+repositories added/removed. A program that changed channel (e.g. Firefox from
+apt to tarball) is marked.
+
+OLD and NEW can be:
+  - a snapshot (.tgz, .7z or extracted directory)
+  - "system"   this machine now (default for NEW)
+  - a build-iso-mx template directory, e.g. build-iso-mx/Template/mxkde
+    (APT packages only: package lists of COMMON + template, minus remove.list)
+
+Options:
+      --added            Only what is in NEW and not in OLD
+      --removed          Only what is in OLD and not in NEW
+      --channel LIST     Only these channels (apt,flatpak,snap,appimage,tarball,repo)
+      --all-packages     Compare every installed APT package, not only the manual ones
+  -f, --format FMT       text (default), md, csv, json
+  -o, --output FILE      Write to FILE instead of the screen
+
+Examples:
+  $ME diff mx-default.tgz mx-mine.tgz            # what I changed on a stock MX
+  $ME diff build-iso-mx/Template/mxkde           # this machine vs the mxkde template
+  $ME diff old-pc.tgz --removed -f md -o missing.md
+EOF2
+}
+
+# diff_rows SRC ALL(true|false): print "channel US key US label US detail US short"
+# (channel "apt_all" = every installed package, used to test presence)
+diff_rows() {
+    local src=$1 all=$2
+    if [[ -d $src && -f $src/package.list && -d $src/../COMMON ]]; then
+        local t c
+        t=$(cd "$src" && pwd); c=$(cd "$src/../COMMON" && pwd)
+        { sed -E '/^[[:space:]]*#/d; s/[[:space:]]*#.*//; s/[[:space:]]+$//' "$c"/*package.list "$t"/*package.list 2>/dev/null | grep '[a-zA-Z0-9]' | LC_ALL=C sort -u > "$WORK/tpl-in"
+          sed -E '/^[[:space:]]*#/d; s/[[:space:]]*#.*//; s/[[:space:]]+$//' "$c"/remove.list "$t"/remove.list 2>/dev/null | grep '[a-zA-Z0-9]' | LC_ALL=C sort -u > "$WORK/tpl-rm"
+          LC_ALL=C comm -23 "$WORK/tpl-in" "$WORK/tpl-rm"; } |
+        while IFS= read -r p; do
+            printf 'apt%s%s%s%s%stemplate %s%s%s\n' "$US" "$p" "$US" "$p" "$US" "${t##*/}" "$US" "$p"
+            printf 'apt_all%s%s%s%s%s%s%s\n' "$US" "$p" "$US" "$p" "$US" "$US" "$p"
+        done
+        return
+    fi
+    if [[ $src == system ]]; then
+        local self tmp
+        self=$(readlink -f "$0")
+        tmp=$(mktemp -d "/tmp/${PROG}-diff.XXXXXX")
+        info "Reading the current system..." >&2
+        "$self" save -o "$tmp" -n current --appimages none --no-opt >/dev/null 2>&1 \
+            || { rm -rf "$tmp"; die "Could not read the current system"; }
+        src=$tmp/current.tgz
+        trap 'rm -rf "$tmp"' RETURN
+    fi
+    (
+        open_snapshot "$src" >/dev/null
+        jq -r --argjson all "$all" '
+          def row: map(if . == null then "" else tostring end) | join("\u001f");
+          def whose: if .scope == "user" then "user " + .user else "system" end;
+          def norm: ascii_downcase | sub("\\.appimage$"; "")
+                    | gsub("[-_.](x86_64|amd64|aarch64|arm64|x64|linux64|linux)"; "")
+                    | sub("[-_ .]v?[0-9].*$"; "");
+          def akey: if (.app // "") != "" then .app else (.file | norm) end;
+          def tkey: if (.product // "") != "" then (.product | ascii_downcase)
+                    elif (.app // "") != "" then .app else (.name | norm) end;
+          (.apt.installed[] | select($all or .manual) | ["apt", .name, .name, .version, (.name | sub(":.*$"; ""))] | row),
+          (.apt.installed[] | ["apt_all", .name, .name, "", (.name | sub(":.*$"; ""))] | row),
+          (.flatpak.refs | map(select(.kind == "app")) | group_by(.id)[]
+              | ["flatpak", .[0].id, .[0].id, (map(whose) | unique | join(", ")),
+                 (.[0].id | split(".") | last | ascii_downcase)] | row),
+          (.snap[] | ["snap", .name, .name, .channel, .name] | row),
+          (.appimages | group_by(akey)[]
+              | ["appimage", (.[0] | akey), (if (.[0].app // "") != "" then .[0].app else .[0].file end),
+                 (map(whose + " " + .path) | join(", ")), (.[0] | akey)] | row),
+          (.tarballs | group_by(tkey)[]
+              | ["tarball", (.[0] | tkey), (if (.[0].product // "") != "" then .[0].product else .[0].name end),
+                 (map(whose + " " + .path + (if .version != "" then " (" + .version + ")" else "" end)) | join(", ")),
+                 (.[0] | tkey)] | row),
+          (.apt.files[] | select(.role == "source") | (.path | split("/") | last) as $b
+              | ["repo", $b, $b, .path, $b] | row)
+        ' "$MANIFEST"
+    )
+}
+
+cmd_diff() {
+    local a="" b="" want_add=1 want_rm=1 all=false fmt=text out="" chans="apt flatpak snap appimage tarball repo"
+    while (( $# )); do
+        case $1 in
+            --added)        want_rm="" ;;
+            --removed)      want_add="" ;;
+            --all-packages) all=true ;;
+            --channel)      chans=${2//,/ }; shift ;;
+            -f|--format)    fmt=$2; shift ;;
+            -o|--output)    out=$2; shift ;;
+            -h|--help)      usage_diff; exit 0 ;;
+            -*) die "diff: unknown option: $1" ;;
+            *)  if [[ -z $a ]]; then a=$1; elif [[ -z $b ]]; then b=$1; else die "diff: too many arguments"; fi ;;
+        esac
+        shift
+    done
+    [[ -n $a ]] || { usage_diff; exit 1; }
+    [[ -n $b ]] || b=system
+    [[ $fmt =~ ^(text|md|csv|json)$ ]] || die "--format: text, md, csv or json"
+    ensure_jq
+    WORK=$(mktemp -d "/tmp/${PROG}.XXXXXX")
+    trap 'rm -rf "$WORK"' EXIT
+
+    diff_rows "$a" "$all" > "$WORK/old" || exit 1
+    diff_rows "$b" "$all" > "$WORK/new" || exit 1
+
+    # change<US>channel<US>label<US>detail<US>moved_from_or_to
+    awk -F"$US" -v OFS="$US" -v add="$want_add" -v rm="$want_rm" -v chans=" $chans " '
+        FNR == 1 { side++ }
+        {
+            ch = $1; key = $2
+            if (side == 1) { o[ch SUBSEP key] = 1; if (ch != "apt_all") { ol[ch SUBSEP key] = $3; od[ch SUBSEP key] = $4; os[ch SUBSEP key] = $5; ok_[++no] = ch SUBSEP key } }
+            else           { n[ch SUBSEP key] = 1; if (ch != "apt_all") { nl[ch SUBSEP key] = $3; nd[ch SUBSEP key] = $4; ns[ch SUBSEP key] = $5; nk_[++nn] = ch SUBSEP key } }
+        }
+        function present(arr, ch, key) { return (ch == "apt") ? ((("apt_all" SUBSEP key) in arr) || (("apt" SUBSEP key) in arr)) : ((ch SUBSEP key) in arr) }
+        END {
+            for (i = 1; i <= nn; i++) { split(nk_[i], p, SUBSEP)
+                if (index(chans, " " p[1] " ") && !present(o, p[1], p[2])) { A[++na] = nk_[i]; as_[ns[nk_[i]]] = as_[ns[nk_[i]]] " " p[1] } }
+            for (i = 1; i <= no; i++) { split(ok_[i], p, SUBSEP)
+                if (index(chans, " " p[1] " ") && !present(n, p[1], p[2])) { R[++nr] = ok_[i]; rs_[os[ok_[i]]] = rs_[os[ok_[i]]] " " p[1] } }
+            if (add) for (i = 1; i <= na; i++) { split(A[i], p, SUBSEP); s = ns[A[i]]; m = ""
+                if (s in rs_) { m = rs_[s]; sub(/^ /, "", m) }
+                print "added", p[1], nl[A[i]], nd[A[i]], m }
+            if (rm) for (i = 1; i <= nr; i++) { split(R[i], p, SUBSEP); s = os[R[i]]; m = ""
+                if (s in as_) { m = as_[s]; sub(/^ /, "", m) }
+                print "removed", p[1], ol[R[i]], od[R[i]], m }
+        }' "$WORK/old" "$WORK/new" | LC_ALL=C sort -t"$US" -k1,1 -k2,2 -k3,3 > "$WORK/result"
+
+    local la=$a lb=$b
+    diff_output() {
+        case $fmt in
+            text) diff_print_text "$la" "$lb" ;;
+            md)   diff_print_md "$la" "$lb" ;;
+            csv)  printf 'change,channel,program,details,channel_change\n'
+                  while IFS=$US read -r c ch l dt m; do
+                      printf '%s,%s,"%s","%s","%s"\n' "$c" "$ch" "${l//\"/\"\"}" "${dt//\"/\"\"}" "$m"
+                  done < "$WORK/result" ;;
+            json) jq -Rn --arg old "$la" --arg new "$lb" '
+                      {old: $old, new: $new, changes: [inputs | split("\u001f")
+                        | {change: .[0], channel: .[1], program: .[2], details: .[3],
+                           channel_change: (if (.[4] // "") == "" then null else .[4] end)}]}' < "$WORK/result" ;;
+        esac
+    }
+    if [[ -n $out ]]; then diff_output > "$out" && ok "Written: $out"
+    else diff_output; fi
+    return 0
+}
+
+diff_print_text() {
+    local c ch l dt m last="" n_add n_rm
+    n_add=$(grep -c "^added$US" "$WORK/result")
+    n_rm=$(grep -c "^removed$US" "$WORK/result")
+    printf '%sOLD:%s %s\n%sNEW:%s %s\n' "$C_BOLD" "$C_0" "$1" "$C_BOLD" "$C_0" "$2"
+    while IFS=$US read -r c ch l dt m; do
+        if [[ $c != "$last" ]]; then
+            if [[ $c == added ]]; then printf '\n%s== Added (%s) ==%s\n' "$C_BOLD$C_G" "$n_add" "$C_0"
+            else printf '\n%s== Removed (%s) ==%s\n' "$C_BOLD$C_R" "$n_rm" "$C_0"; fi
+            last=$c
+        fi
+        local sign="+" col=$C_G
+        [[ $c == removed ]] && sign="-" col=$C_R
+        printf '  %s%s%s %-9s %-40s %s%s%s' "$col" "$sign" "$C_0" "[$ch]" "$l" "$C_DIM" "$dt" "$C_0"
+        if [[ -n $m ]]; then
+            if [[ $c == added ]]; then printf '  %s(channel change: was %s)%s' "$C_Y" "$m" "$C_0"
+            else printf '  %s(channel change: now %s)%s' "$C_Y" "$m" "$C_0"; fi
+        fi
+        printf '\n'
+    done < "$WORK/result"
+    [[ -s $WORK/result ]] || printf '\nNo differences.\n'
+}
+
+diff_print_md() {
+    printf '# Differences\n\n- **OLD:** %s\n- **NEW:** %s\n\n' "$1" "$2"
+    printf '| Change | Channel | Program | Details | Channel change |\n|---|---|---|---|---|\n'
+    local c ch l dt m
+    while IFS=$US read -r c ch l dt m; do
+        printf '| %s | %s | %s | %s | %s |\n' "$c" "$ch" "${l//|/\\|}" "${dt//|/\\|}" "$m"
+    done < "$WORK/result"
+}
+
+#==============================================================================
 #  MAIN
 #==============================================================================
 usage() {
@@ -1711,6 +2160,7 @@ Usage:
   sudo $ME save    [options]              create a snapshot (.tgz or .7z)
        $ME show    SNAPSHOT [options]     show what a snapshot contains
   sudo $ME restore SNAPSHOT [options]     reinstall everything on this machine
+       $ME diff    OLD [NEW] [options]    programs added/removed, by channel
        $ME iso     SNAPSHOT [options]     make a build-iso-mx flavour from it
        $ME version
 
@@ -1726,6 +2176,7 @@ main() {
         show)            cmd_show "$@" ;;
         restore)         cmd_restore "$@" ;;
         iso)             cmd_iso "$@" ;;
+        diff)            cmd_diff "$@" ;;
         version|-V|--version) echo "$PROG $VERSION (format $FORMAT_VERSION)" ;;
         ""|-h|--help|help) usage ;;
         *) err "Unknown command: $cmd"; usage; exit 1 ;;

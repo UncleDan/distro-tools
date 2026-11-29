@@ -186,10 +186,11 @@ Debian or MX Linux system — not only APT packages.
 | Foreign architectures (e.g. `i386`) | ✓ | ✓ | – |
 | Flatpak remotes + apps + runtimes, **system and per user** | ✓ (with remote keys) | ✓ | installed at first boot |
 | Snap | ✓ | ✓ (if snapd is installed) | – |
-| AppImages, **system and per user** | listed, `--with-appimages` stores them | ✓ if stored | `/opt/AppImages` |
-| Tarball apps: Firefox, Thunderbird… (`/opt`, `~/.local/opt`, …) | ✓ product/version/channel/language | re-downloaded from Mozilla | downloaded into `/opt` |
+| AppImages, **system and per user** (pCloud, Avidemux, …) | ✓ stored unless they can be re-downloaded | ✓ | `/opt/AppImages` |
+| Firefox, Thunderbird, **Zen** from tarballs (`/opt`, `~/.local/opt`, `~/.tarball-installations`, …) | ✓ product/version/channel/language | downloaded again | downloaded into `/opt` |
+| Known apps in a folder (**Invoicex**) | ✓ folder stored | ✓ + required packages (Java) | `/opt/<app>` |
 | Other tarball apps in `/opt`, `/usr/local` | listed, `--with-opt` stores them | ✓ if stored | ✓ if stored |
-| Menu entries (`.desktop`), their icons, launcher links | ✓ | ✓ | ✓ |
+| Menu entries (`.desktop`), autostart entries, icons, launcher links and scripts | ✓ | ✓ | ✓ |
 | User profiles (Firefox, Thunderbird, settings…) | *planned:* `--with-profiles` | | |
 
 The snapshot is a **JSON manifest** plus the raw files it refers to, in a `.tgz`
@@ -219,7 +220,28 @@ saves only the current user plus the readable system parts.
 | `-o DIR` / `-n NAME` | output directory / archive name |
 | `--7z` | `.7z` instead of `.tgz` |
 | `-u daniele,anna` / `--no-users` | only some users / system items only |
-| `--with-appimages` `--with-opt` `--with-debs` / `--all-data` | store the binaries too |
+| `--appimages auto\|all\|none` | AppImage files to store (default `auto`: those that cannot be downloaded again) |
+| `--with-opt` / `--no-opt` | store all the `/opt`-like folders / none (default: only known apps such as Invoicex) |
+| `--with-debs` | store the local `.deb` packages (dpkg-repack) |
+| `--all-data` | `--appimages all --with-opt --with-debs` |
+
+### Known applications
+
+Some applications are recognised by name and handled specially:
+
+| App | Usually installed as | Save | Restore / ISO |
+|---|---|---|---|
+| Zen Browser | tarball in `~/.tarball-installations/zen` (+ `~/.local/bin/zen`), AppImage or Flatpak | listed | latest release downloaded from GitHub |
+| Firefox, Thunderbird | tarball | listed (product, channel, language) | latest of the same channel from download.mozilla.org |
+| pCloud | AppImage (often `~/pcloud`) + autostart entry | AppImage stored | copied back; `libfuse2t64` installed |
+| Avidemux | AppImage | stored | copied back; `libfuse2t64` installed |
+| Invoicex | Java folder (e.g. `~/invoicex`, `/opt/invoicex`) | folder stored | copied back; `default-jre` installed |
+
+Add your own in `~/.config/pkg-snapshot/catalog.conf`, one per line:
+`name-regex|key|direct-AppImage-URL|web page|needed APT packages` — e.g.
+`^kdenlive|kdenlive|||` to always store Kdenlive, or
+`^myapp|myapp||https://example.com|default-jre`. With a direct URL
+(`%ARCH%` = `x86_64`/`aarch64`) the AppImage is downloaded again instead of stored.
 
 ### 2. Look inside
 
@@ -229,7 +251,31 @@ saves only the current user plus the readable system parts.
 ./pkg-snapshot.sh show snapshot.tgz --json       # the whole manifest
 ```
 
-### 3. Restore on another machine (or after a reinstall)
+### 3. What did I add or remove? (`diff`)
+
+```bash
+./pkg-snapshot.sh diff mx-default.tgz mx-mine.tgz          # stock MX vs my MX
+./pkg-snapshot.sh diff old-pc.tgz                          # snapshot vs this machine now
+./pkg-snapshot.sh diff build-iso-mx/Template/mxkde         # the mxkde template vs this machine
+./pkg-snapshot.sh diff a.tgz b.tgz --removed -f md -o removed.md
+```
+
+```
+== Added (3) ==
+  + [flatpak]  org.videolan.VLC            system        (channel change: was apt)
+  + [appimage] pcloud                      user daniele /home/daniele/pcloud
+  + [tarball]  Zen                         user daniele /home/daniele/.tarball-installations/zen (1.17b)
+== Removed (1) ==
+  - [apt]      vlc                         3.0.21-1      (channel change: now flatpak)
+```
+
+Channels: `apt`, `flatpak`, `snap`, `appimage`, `tarball`, `repo` (APT source files).
+APT compares the manually installed packages (a package that became a dependency is not
+"removed"); `--all-packages` compares everything. Options: `--added`, `--removed`,
+`--channel apt,flatpak`, `-f text|md|csv|json`, `-o FILE`. `OLD`/`NEW` can be a snapshot,
+`system` (default for `NEW`) or a build-iso-mx template directory.
+
+### 4. Restore on another machine (or after a reinstall)
 
 ```bash
 sudo ./pkg-snapshot.sh restore snapshot.tgz --dry-run    # see what would happen
@@ -246,6 +292,11 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
   language) from `download.mozilla.org`; `--prefer-stored` uses the stored copy instead.
 - Different user name on the new machine: `--map daniele:dan`. Paths inside the
   home are moved accordingly (also inside `.desktop` files).
+- **`--to-system`**: what was installed for a user is installed for everybody —
+  tarball apps in `/opt/<app>`, AppImages in `/opt/AppImages`, menu entries in
+  `/usr/local/share/applications`, autostart entries in `/etc/xdg/autostart`, launchers in
+  `/usr/local/bin`, per-user Flatpaks with `--system`; paths inside menu entries and
+  launcher scripts are rewritten (e.g. `~/.tarball-installations/zen/zen` → `/opt/zen/zen`).
 - Everything that could not be done is listed at the end and saved in
   `pkg-snapshot-restore_<date>.txt`.
 
@@ -256,13 +307,14 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
 | `--overwrite` | also replace existing files that differ |
 | `-n` / `--dry-run` | print the commands, change nothing |
 | `--map OLD:NEW` | user mapping (repeatable) |
+| `--to-system` | install per-user items system-wide |
 | `--lang it` | language of the Mozilla downloads |
 | `--no-tui` | plain y/n questions instead of whiptail |
 
 > Restoring a snapshot taken on MX onto plain Debian (or vice versa) works, but
 > check the repository checklist: MX repositories on Debian are usually not what you want.
 
-### 4. Build an MX ISO with the same software (build-iso-mx)
+### 5. Build an MX ISO with the same software (build-iso-mx)
 
 ```bash
 git clone https://github.com/MX-Linux/build-iso-mx.git   # or your fork / the 25.2 tag
@@ -314,7 +366,6 @@ sudo ./pkg-snapshot.sh restore /media/usb/pkg-snapshot_old-pc_20261128-1945.tgz
 
 - `--with-profiles`: save/restore user profiles (Firefox, Thunderbird, KDE/Xfce settings…)
   as optional sections of the same archive (`profiles` is already reserved in the manifest).
-- `diff` between two snapshots.
 
 ## Notes
 
