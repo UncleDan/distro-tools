@@ -23,7 +23,7 @@ the scripts depends on the others — copy just the one you need.
 | `rename-distro.sh` | changes the name a Linux install reports about itself |
 | `wallpapers.sh` | installs the wallpapers of `wallpapers/` so the desktop settings (KDE, GNOME, Xfce, LXQt, Fluxbox…) can pick them, and can set one |
 | `clean-cache.sh` | clears caches and regenerable data, for one user or all of them |
-| `app-install.sh` | installs Firefox, Thunderbird, Zen, Chrome, TeamViewer, Avidemux, pCloud, Invoicex… from the official repository, else AppImage, else tarball |
+| `app-install.sh` | installs Firefox, Thunderbird, Zen, Chrome, TeamViewer, AnyDesk, Webex, Veeam Agent, Avidemux, pCloud, Invoicex… from the official repository, else AppImage, else tarball |
 | `install-scripts.sh` | symlinks the others into `/usr/local/bin` so they run from anywhere |
 
 ---
@@ -775,6 +775,9 @@ sudo ./app-install.sh --dry-run --all        # see what it would do
 | Claude Desktop | Anthropic APT repo | key fingerprint checked |
 | VS Code | Microsoft APT repo | |
 | VSCodium | VSCodium APT repo | |
+| AnyDesk | AnyDesk APT repo | same key file and list as AnyDesk's own guide (`keys.anydesk.com.asc`, `anydesk-stable.list`) |
+| Webex | official `.deb` | amd64 only; it adds no repository, so run it again to update |
+| Veeam Agent for Linux | official `veeam-release` package → Veeam APT repo | amd64; `blksnap veeam` on kernel 5.10+ (Debian 11+, Ubuntu 22.04+, headers of the running kernel), `veeam` alone on older ones |
 
 - AppImages go to `/opt/AppImages/<Name>.AppImage`, with a link in `/usr/local/bin`,
   a menu entry and the icon taken from the AppImage; tarballs go to `/opt/<app>`.

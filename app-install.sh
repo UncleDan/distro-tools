@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-55-33
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 19-42-42
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -213,6 +213,9 @@ APPS=(
     'claude|Claude Desktop|repo|claude-desktop|https://code.claude.com/docs/en/desktop-linux|'
     'vscode|Visual Studio Code|repo|code|https://code.visualstudio.com/|'
     'vscodium|VSCodium|repo|codium|https://vscodium.com/|'
+    'anydesk|AnyDesk|repo|anydesk|https://anydesk.com/download|'
+    'webex|Webex|deb|webex|https://www.webex.com/downloads.html|'
+    'veeam|Veeam Agent for Linux|deb|veeam|https://www.veeam.com/products/free/linux.html|'
 )
 
 app_field() {  # id field-number
@@ -714,6 +717,54 @@ repo_vscodium() {
     fi
     apt_update
     apt_install codium
+}
+
+# AnyDesk: official repository, same file and line as deb.anydesk.com/howto.html
+repo_anydesk() {
+    local key=/etc/apt/keyrings/keys.anydesk.com.asc f=/etc/apt/sources.list.d/anydesk-stable.list
+    if ! repo_present deb.anydesk.com; then
+        local tmp
+        tmp=$(mktemp)
+        download https://keys.anydesk.com/repos/DEB-GPG-KEY "$tmp" || { rm -f "$tmp"; return 1; }
+        grep -q 'BEGIN PGP PUBLIC KEY BLOCK' "$tmp" || { rm -f "$tmp"; warn "AnyDesk: the key downloaded is not a PGP key"; return 1; }
+        run install -d -m 0755 /etc/apt/keyrings
+        run install -m 0644 "$tmp" "$key"; rm -f "$tmp"
+        local line="deb [signed-by=$key] https://deb.anydesk.com all main"
+        if [[ -n $DRY_RUN ]]; then run tee "$f" <<<"$line"; else echo "$line" > "$f"; fi
+        ok "repository $f"; APT_UPDATED=""
+    fi
+    apt_update
+    apt_install anydesk
+}
+
+# Webex: official .deb (amd64). It adds no repository: run again to update.
+deb_webex() {
+    [[ $ARCH == amd64 ]] || { warn "Webex is only available for amd64"; return 1; }
+    deb_install_url https://binaries.webex.com/WebexDesktop-Ubuntu-Official-Package/Webex.deb webex || return 1
+    info "Webex adds no repository: run this again to update it"
+}
+
+# Veeam Agent for Linux: the veeam-release package adds Veeam's repository and
+# key, then "blksnap veeam" (kernel 5.10 and later: Debian 11+, Ubuntu 22.04+)
+# or "veeam" alone on older kernels
+deb_veeam() {
+    [[ $ARCH == amd64 ]] || { warn "Veeam Agent for Linux: only amd64 is handled here"; return 1; }
+    local pool=https://repository.veeam.com/backup/linux/agent/dpkg/debian/public/pool/veeam/v/veeam-release-deb
+    if ! repo_present repository.veeam.com; then
+        local rel
+        rel=$(curl -fsSL "$pool/" 2>/dev/null | grep -oE 'veeam-release-deb_[0-9.]+_amd64\.deb' | sort -uV | tail -n1)
+        deb_install_url "$pool/${rel:-veeam-release-deb_1.0.11_amd64.deb}" veeam-release-deb || return 1
+        APT_UPDATED=""
+    fi
+    apt_update
+    local kver k1 k2 pkgs=(veeam)
+    kver=$(uname -r); k1=${kver%%.*}; k2=${kver#*.}; k2=${k2%%[.-]*}
+    if { (( k1 > 5 )) || (( k1 == 5 && k2 >= 10 )); } && has_candidate blksnap; then
+        pkgs=(blksnap veeam)
+        # blksnap is a DKMS module: it needs the headers of the running kernel
+        has_candidate "linux-headers-$kver" && install_needs "linux-headers-$kver"
+    fi
+    apt_install "${pkgs[@]}"
 }
 
 #------------------------------------------------------------------------------
