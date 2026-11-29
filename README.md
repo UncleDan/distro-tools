@@ -8,6 +8,7 @@ them depends on the others — copy just the one you need.
 |---|---|
 | `repo-sync.sh` | copies APT repositories and their signing keys between machines |
 | `rename-distro.sh` | changes the name a Linux install reports about itself |
+| `wallpapers.sh` | installs the wallpapers of `wallpapers/` so the desktop settings (KDE, GNOME, Xfce, LXQt, Fluxbox…) can pick them, and can set one |
 | `clean-cache.sh` | clears caches and regenerable data, for one user or all of them |
 | `install-scripts.sh` | symlinks the others into `/usr/local/bin` so they run from anywhere |
 
@@ -227,6 +228,75 @@ file goes back where, and asks before overwriting.
   everywhere.
 - This only changes what the system *says*. Package sources, branding
   artwork and installed distro packages are untouched.
+
+---
+
+# wallpapers.sh
+
+Installs the wallpapers kept in the `wallpapers/` folder of this repository so that the
+**desktop's own settings can select them**, and optionally sets one as the wallpaper.
+The desktop is detected (running session, `XDG_CURRENT_DESKTOP`, installed packages);
+`--de` overrides it.
+
+## Usage
+
+```
+sudo ./wallpapers.sh install                 # for every user, in /usr/share
+./wallpapers.sh install --user               # only for you, in ~/.local/share
+sudo ./wallpapers.sh install --set random    # install and set one
+./wallpapers.sh set "Green Code"             # by title, number, file name or path
+./wallpapers.sh list                         # number, title, photographer
+./wallpapers.sh status                       # desktop detected, what is installed
+sudo ./wallpapers.sh remove
+./wallpapers.sh                              # asks what to do
+```
+
+## Where the files go
+
+The images are always copied, together with `ATTRIBUTION.md` and `index.tsv`, to the
+sub-folder **`backgrounds/custom/<collection>/`** (under `/usr/share` or `~/.local/share`;
+`--folder NAME` uses another name); then, depending on the desktop:
+
+| Desktop | Registered as | Set with |
+|---|---|---|
+| KDE Plasma | one package per image in `wallpapers/custom-<collection>-<name>/` (`metadata.json` with title, photographer, license) | `plasma-apply-wallpaperimage` |
+| GNOME, Budgie | `gnome-background-properties/custom-<collection>.xml` | `gsettings` |
+| Cinnamon | `cinnamon-background-properties/…xml` (+ the GNOME one) | `gsettings` |
+| MATE | `mate-background-properties/…xml` | `gsettings` |
+| LXQt | link `lxqt/wallpapers/custom/<collection>` | `pcmanfm-qt` |
+| Xfce | — pick the folder in Desktop settings → Folder → Other… | `xfconf-query` (every monitor and workspace) |
+| LXDE | — pick the folder in Desktop Preferences | `pcmanfm` |
+| Fluxbox | — | `fbsetbg` |
+| Openbox, IceWM, JWM | — | `feh` (or `nitrogen`) |
+| niri | — | prints the `spawn-at-startup "swaybg" …` line to add |
+
+`--de all` registers the collection for KDE, GNOME, Cinnamon, MATE and LXQt at once —
+useful on a machine with more than one desktop. When run with `sudo`, `set` changes the
+wallpaper of the user who called sudo, inside their graphical session.
+
+## Adding wallpapers
+
+Every sub-folder of `wallpapers/` is a collection (`-c NAME` installs only one).
+Titles and photographers come from `<collection>/index.tsv`:
+
+```
+file<TAB>title<TAB>author<TAB>source URL<TAB>license
+```
+
+Without it, the title is made from the file name. Credits for the images shipped here are in
+[`wallpapers/ATTRIBUTION.md`](wallpapers/ATTRIBUTION.md) (Unsplash License). All of them are
+1920×1080 (Full HD); a collection can also have its own `ATTRIBUTION.md`, copied with it.
+
+## Options
+
+| Option | |
+|---|---|
+| `--system` / `--user` | `/usr/share` (default as root) / `~/.local/share` (default otherwise) |
+| `--de DESKTOP` | `kde gnome cinnamon budgie mate xfce lxqt lxde fluxbox openbox icewm jwm niri all` |
+| `-c`, `--collection NAME` | only one folder of `wallpapers/` |
+| `-f`, `--folder NAME` | sub-folder of `backgrounds/` (default `custom`) |
+| `-s`, `--set WHAT` | with `install`: also set it (`random`, number, title, file name, path) |
+| `-y`, `--yes` / `-n`, `--dry-run` / `--no-tui` | no questions / show only / plain prompts |
 
 ---
 
