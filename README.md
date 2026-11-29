@@ -393,8 +393,36 @@ sudo ./app-install.sh --dry-run --all        # see what it would do
   `--user` uses `~/Applications`, `~/.local/opt`, `~/.local/bin` instead.
 - Repositories are written in deb822 format (`/etc/apt/sources.list.d/*.sources`) with the
   keys in `/etc/apt/keyrings`; an existing repository for the same URL is reused.
-- Options: `--all`, `--list`, `--file ID=PATH`, `--user`, `--lang it`, `--force`, `-y`,
-  `--dry-run`, `--no-tui`.
+
+## Command line (no checklist, unattended)
+
+The checklist appears only when nothing is selected on the command line.
+
+| Option | |
+|---|---|
+| `APP…`, `--apps a,b` | these applications (`APP:METHOD` or `--method APP=METHOD` forces a method) |
+| `-a`, `--all` / `-m`, `--missing` | every application / only those not installed yet |
+| `-x`, `--exclude a,b` | leave some out |
+| `--prefer tarball` | try these methods first for every application that has them |
+| `--remove-esr` / `--keep-esr` | what to do with `firefox-esr` after installing Firefox |
+| `--file ID=PATH` | the pCloud AppImage / Invoicex package downloaded by hand |
+| `--user` | AppImages/tarballs in `~/Applications`, `~/.local/opt`, `~/.local/bin` |
+| `--lang it` | language pack / tarball language for the Mozilla apps |
+| `--force` | replace AppImages/tarballs already there |
+| `-y`, `--yes` | default answer to every question |
+| `-N`, `--non-interactive` | never ask: implies `-y` and `--no-tui`, apt with `DEBIAN_FRONTEND=noninteractive` keeping modified config files; a selection is required |
+| `--log FILE` | also write the output to a file |
+| `-n`, `--dry-run` / `-l`, `--list` | show what would be done / what is installed |
+
+```bash
+sudo ./app-install.sh --missing -N --log /var/log/app-install.log    # unattended
+sudo ./app-install.sh -N firefox thunderbird --remove-esr
+sudo ./app-install.sh --all -x teamviewer,vscode -y
+sudo ./app-install.sh -N --prefer tarball firefox zen
+```
+
+Exit status: `0` everything installed, `1` something failed, `3` something needs a manual
+step (pCloud or Invoicex not downloaded yet) — handy in scripts.
 
 ## Notes
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 09-51-07
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 10-37-22
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -8,6 +8,7 @@
 #   sudo app-install                    checklist of the applications
 #   sudo app-install firefox zen        only these
 #   sudo app-install zen:tarball        force a method for one application
+#   sudo app-install --missing -N       everything not installed, no questions
 #   app-install --list                  what is installed and how
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -38,7 +39,7 @@ die()     { printf '%s✗ %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
 todo()    { REPORT+=("$*"); warn "$*"; }
 have()    { command -v "$1" >/dev/null 2>&1; }
 
-DRY_RUN="" ASSUME_YES="" FORCE="" USER_MODE="" NO_TUI=""
+DRY_RUN="" ASSUME_YES="" FORCE="" USER_MODE="" NO_TUI="" NONINTERACTIVE="" ESR_ACTION=""
 run() {
     if [[ -n $DRY_RUN ]]; then
         { printf '  %s[dry-run]%s' "$C_Y" "$C_0"; printf ' %q' "$@"; printf '\n'; } >&2; return 0
@@ -109,8 +110,19 @@ APT_UPDATED=""
 apt_update() {
     [[ -n $APT_UPDATED ]] && return 0
     info "apt-get update"
-    run apt-get update -qq || warn "apt-get update reported errors"
+    apt_get update -qq || warn "apt-get update reported errors"
     APT_UPDATED=1
+}
+
+# apt-get with the options for unattended runs (no debconf questions, keep
+# modified configuration files)
+apt_get() {
+    local -a o=()
+    if [[ -n $NONINTERACTIVE ]]; then
+        export DEBIAN_FRONTEND=noninteractive
+        o=(-q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    fi
+    run apt-get "${o[@]}" "$@"
 }
 
 apt_install() {  # pkgs...
@@ -118,8 +130,7 @@ apt_install() {  # pkgs...
     local x
     for x in "$@"; do pkg_installed "$x" || p+=("$x"); done
     (( ${#p[@]} )) || return 0
-    [[ -n $ASSUME_YES ]] && export DEBIAN_FRONTEND=noninteractive
-    run apt-get install -y "${p[@]}"
+    apt_get install -y "${p[@]}"
 }
 
 # Packages an AppImage/tarball needs (libfuse2t64 falls back to libfuse2 on older systems)
@@ -255,6 +266,7 @@ install_appimage() {
     dir=$(appimage_dir)
     dest=$dir/$name.AppImage
     dest=${dest// /-}
+    if [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force to replace it)"; return 0; fi
     run install -d "$dir"
     if [[ -f $src ]]; then
         run install -m 0755 "$src" "$dest" || return 1
@@ -361,8 +373,14 @@ repo_firefox() {
     l=$(l10n_pkg firefox)
     apt_install firefox $l || return 1
     if pkg_installed firefox-esr; then
-        if [[ -n $ASSUME_YES ]] || confirm "Remove Firefox ESR (firefox-esr)?"; then
-            run apt-get purge -y 'firefox-esr' 'firefox-esr-l10n-*' && ok "firefox-esr removed"
+        local remove=""
+        case $ESR_ACTION in
+            remove) remove=1 ;;
+            keep)   ;;
+            *)      if [[ -n $ASSUME_YES ]] || confirm "Remove Firefox ESR (firefox-esr)?"; then remove=1; fi ;;
+        esac
+        if [[ -n $remove ]]; then
+            apt_get purge -y 'firefox-esr' 'firefox-esr-l10n-*' && ok "firefox-esr removed"
         else
             info "firefox-esr kept"
         fi
@@ -390,10 +408,10 @@ deb_install_url() {  # url name
     tmp=$(mktemp -d)
     chmod 755 "$tmp"
     info "download $1"
-    if [[ -n $DRY_RUN ]]; then run apt-get install -y "$tmp/$2.deb"; rm -rf "$tmp"; return 0; fi
+    if [[ -n $DRY_RUN ]]; then apt_get install -y "$tmp/$2.deb"; rm -rf "$tmp"; return 0; fi
     download "$1" "$tmp/$2.deb" || { rm -rf "$tmp"; return 1; }
     apt_update
-    apt-get install -y "$tmp/$2.deb"
+    apt_get install -y "$tmp/$2.deb"
     local rc=$?
     rm -rf "$tmp"
     return $rc
@@ -457,7 +475,7 @@ local_invoicex() {
     install_needs default-jre
     case ${f,,} in
         *.deb)
-            apt_update; run apt-get install -y "$(readlink -f "$f")" ;;
+            apt_update; apt_get install -y "$(readlink -f "$f")" ;;
         *.zip|*.tar.gz|*.tgz|*.tar.xz|*.tar.bz2)
             local dest tmp top jar sh
             dest=$(opt_dir)/invoicex
@@ -493,6 +511,10 @@ local_invoicex() {
             fi
             ok "Invoicex -> $dest" ;;
         *.sh|*.run|*.bin)
+            if [[ -n $NONINTERACTIVE ]]; then
+                todo "Invoicex: $f is an interactive installer, run it by hand (not started in --non-interactive mode)"
+                return 2
+            fi
             info "Starting the Invoicex installer (follow its instructions)"
             run chmod +x "$f"; run "$f" ;;
         *)  todo "Invoicex: unknown file type: $f"; return 1 ;;
@@ -580,7 +602,7 @@ cmd_list() {
 }
 
 confirm() {
-    [[ -t 0 ]] || return 1
+    [[ -z $NONINTERACTIVE && -t 0 ]] || return 1
     local a
     read -r -p "  $1 [y/N] " a
     [[ $a == [yYsS]* ]]
@@ -617,25 +639,52 @@ repository > official .deb > AppImage > tarball (no Flatpak, no Snap)
 
 Usage: sudo $ME [options] [APP[:METHOD]...]
 
-Without APPs a checklist is shown. Applications:
+Without APPs (and without --all / --missing) a checklist is shown. Applications:
 $(for id in $(app_ids); do printf '  %-12s %-20s methods: %s\n' "$id" "$(app_field "$id" 2)" "$(app_field "$id" 3)"; done)
 
 Methods: repo, deb, apt, appimage, tarball, local (a file downloaded by hand,
 searched in ~/Downloads, ~/Scaricati and the current directory).
 Example: sudo $ME firefox thunderbird zen:tarball pcloud
 
-Options:
-  -a, --all             Install every application of the list
-  -l, --list            Show what is installed and how
+Selection (no checklist when one of these, or an APP, is given):
+  -a, --all             Every application of the list
+  -m, --missing         Every application that is not installed yet
+      --apps LIST       Comma separated list, same as naming the APPs
+  -x, --exclude LIST    Leave out these applications (with --all / --missing)
+
+How:
+      --prefer LIST     Try these methods first, for every application that has
+                        them (e.g. --prefer tarball, --prefer appimage,repo)
+      --method ID=M     Force method M for one application (same as ID:M)
       --file ID=PATH    File downloaded by hand (pCloud AppImage, Invoicex package)
       --user            AppImages/tarballs for the current user only
                         (~/Applications, ~/.local/opt) instead of /opt
       --lang CODE       Language of the Mozilla language pack / tarball (e.g. it)
-      --force           Reinstall AppImages/tarballs that are already there
-  -y, --yes             Do not ask (also removes firefox-esr when Firefox is installed)
-  -n, --dry-run         Show what would be done
+      --force           Replace AppImages/tarballs that are already there
+      --remove-esr      Remove firefox-esr after installing Firefox
+      --keep-esr        Keep firefox-esr
+
+Interaction:
+  -y, --yes             Accept the default answer to every question
+                        (firefox-esr is removed unless --keep-esr)
+  -N, --non-interactive Never ask anything: implies --yes and --no-tui, apt runs
+                        with DEBIAN_FRONTEND=noninteractive and keeps modified
+                        configuration files; an APP selection is required
       --no-tui          Plain questions instead of the whiptail checklist
+      --log FILE        Also write all the output to FILE
+  -n, --dry-run         Show what would be done
+  -l, --list            Show what is installed and how, then exit
   -h, --help            This help
+
+Exit status: 0 everything installed, 1 something failed,
+             3 something needs a manual step (e.g. pCloud/Invoicex not downloaded)
+
+Examples:
+  sudo $ME --missing -N                          everything missing, unattended
+  sudo $ME -N firefox thunderbird --remove-esr   Mozilla apps, drop the ESR
+  sudo $ME --all -x teamviewer,vscode -y         all but two, default answers
+  sudo $ME -N --prefer tarball firefox zen       tarballs instead of repo/AppImage
+  sudo $ME -N pcloud --file pcloud=~/pcloud.AppImage
 EOF
 }
 
@@ -644,10 +693,19 @@ SELECTED=""
 MOZ_LANG=""
 
 main() {
-    local list_only="" all="" args=()
+    local list_only="" all="" missing="" exclude="" prefer="" logfile="" args=()
     while (( $# )); do
         case $1 in
             -a|--all)    all=1 ;;
+            -m|--missing) missing=1 ;;
+            --apps)      IFS=, read -ra _a <<<"$2"; args+=("${_a[@]}"); shift ;;
+            -x|--exclude) exclude+=",$2"; shift ;;
+            --prefer)    prefer=${2//,/ }; shift ;;
+            --method)    [[ $2 == *=* ]] || die "--method expects ID=METHOD"; args+=("${2%%=*}:${2#*=}"); shift ;;
+            --remove-esr) ESR_ACTION=remove ;;
+            --keep-esr)  ESR_ACTION=keep ;;
+            -N|--non-interactive|--unattended) NONINTERACTIVE=1 ASSUME_YES=1 NO_TUI=1 ;;
+            --log)       logfile=$2; shift ;;
             -l|--list)   list_only=1 ;;
             --file)      [[ $2 == *=* ]] || die "--file expects ID=PATH"; LOCAL_FILE[${2%%=*}]=$(readlink -f "${2#*=}"); shift ;;
             --user)      USER_MODE=1 ;;
@@ -664,13 +722,28 @@ main() {
         shift
     done
     have dpkg || die "This is not a Debian based system"
+    if [[ -n $logfile ]]; then
+        exec > >(tee -a "$logfile") 2>&1
+        info "$PROG $VERSION - $(date '+%Y-%m-%d %H:%M:%S') - log: $logfile"
+    fi
     if [[ -n $list_only ]]; then cmd_list; exit 0; fi
+    local pm
+    for pm in $prefer; do
+        [[ $pm =~ ^(repo|deb|apt|appimage|tarball|local)$ ]] || die "--prefer: unknown method $pm"
+    done
     [[ $EUID -eq 0 || -n $DRY_RUN ]] || die "Run as root: sudo $ME ${args[*]}"
 
     local a id m
-    if [[ -n $all ]]; then
-        SELECTED=$(app_ids | tr '\n' ' ')
-    elif (( ${#args[@]} )); then
+    if [[ -n $all || -n $missing ]]; then
+        for id in $(app_ids); do
+            [[ ",$exclude," == *",$id,"* ]] && continue
+            if [[ -n $missing && -z $all && -n $(status_of "$id") ]]; then
+                skip "$(app_field "$id" 2): already installed ($(status_of "$id"))"; continue
+            fi
+            SELECTED+="$id "
+        done
+    fi
+    if (( ${#args[@]} )); then
         for a in "${args[@]}"; do
             id=${a%%:*}
             app_field "$id" 1 >/dev/null || die "Unknown application: $id (see --help)"
@@ -679,10 +752,13 @@ main() {
                 [[ $m =~ ^(repo|deb|apt|appimage|tarball|local)$ ]] || die "Unknown method: $m"
                 FORCED_METHOD[$id]=$m
             fi
-            SELECTED+="$id "
+            [[ " $SELECTED " == *" $id "* ]] || SELECTED+="$id "
         done
-    else
+    elif [[ -z $all && -z $missing ]]; then
+        [[ -n $NONINTERACTIVE ]] && die "--non-interactive needs a selection: APP names, --apps, --all or --missing"
         SELECTED=$(choose_apps | tr '\n' ' ')
+        local e
+        for e in ${exclude//,/ }; do SELECTED=${SELECTED//$e /}; done
     fi
     [[ -n ${SELECTED// /} ]] || { info "Nothing selected"; exit 0; }
 
@@ -690,10 +766,17 @@ main() {
 
     section "$PROG $VERSION${DRY_RUN:+  [DRY RUN]}"
     info "Applications: $SELECTED"
-    local name methods method rc done_list=() fail_list=()
+    local name methods method rc done_list=() fail_list=() manual=0
     for id in $SELECTED; do
         name=$(app_field "$id" 2)
         methods=${FORCED_METHOD[$id]:-$(app_field "$id" 3)}
+        if [[ -z ${FORCED_METHOD[$id]:-} && -n $prefer ]]; then
+            # move the preferred methods (that this application has) to the front
+            local first="" rest="" mm
+            for mm in $prefer; do [[ " $methods " == *" $mm "* ]] && first+="$mm "; done
+            for mm in $methods; do [[ " $first " == *" $mm "* ]] || rest+="$mm "; done
+            methods="$first$rest"
+        fi
         section "$name"
         rc=1
         for method in $methods; do
@@ -704,7 +787,7 @@ main() {
             "${method}_$id"
             rc=$?
             (( rc == 0 )) && { done_list+=("$name ($method)"); break; }
-            (( rc == 2 )) && break   # needs a manual step, already reported
+            (( rc == 2 )) && { manual=1; break; }   # needs a manual step, already reported
             warn "$name: $method failed, trying the next method"
         done
         (( rc == 1 )) && { fail_list+=("$name"); todo "$name could not be installed (see $(app_field "$id" 5))"; }
@@ -717,7 +800,9 @@ main() {
         warn "To do by hand:"
         printf '    - %s\n' "${REPORT[@]}"
     fi
-    (( ${#fail_list[@]} == 0 ))
+    (( ${#fail_list[@]} )) && return 1
+    (( manual )) && return 3
+    return 0
 }
 
 main "$@"
