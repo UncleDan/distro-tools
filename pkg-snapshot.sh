@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 09-51-07
+# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 10-46-30
 #
 # Save, restore and turn into an MX respin everything that is installed on a
 # Debian / MX Linux system: APT packages, APT repositories and signing keys,
@@ -341,8 +341,9 @@ save_system() {
         foreign_architectures "=$(json_str_array "${FOREIGN_ARCHES[@]}")" \
         kernel "$(uname -r)" \
         init "$init" \
+        desktop "$(detect_desktop)" \
         lang "${LANG:-}")
-    ok "$(os_val PRETTY_NAME) ($ARCH${FOREIGN_ARCHES[*]:+ + ${FOREIGN_ARCHES[*]}}, $init)"
+    ok "$(os_val PRETTY_NAME) ($ARCH${FOREIGN_ARCHES[*]:+ + ${FOREIGN_ARCHES[*]}}, $init, desktop: $(desk_name "$(detect_desktop)"))"
     [[ -r /etc/mx-version ]] && ok "MX: $(head -n1 /etc/mx-version)"
 }
 
@@ -893,7 +894,7 @@ print_summary() {
     section "Snapshot summary"
     jq -r '
       "  Created : \(.created) on \(.host) (tool \(.tool_version), root: \(.saved_as_root))",
-      "  System  : \(.system.pretty_name) [\(.system.architecture)]" + (if .system.mx_version != "" then " - " + .system.mx_version else "" end),
+      "  System  : \(.system.pretty_name) [\(.system.architecture)]" + (if .system.mx_version != "" then " - " + .system.mx_version else "" end) + (if (.system.desktop // "") != "" then ", desktop: " + .system.desktop else "" end),
       "  Users   : " + ([.users[].name] | join(", ") | if . == "" then "-" else . end),
       "  APT     : \(.apt.installed | length) installed, \([.apt.installed[] | select(.manual)] | length) manual, \([.apt.installed[] | select(.local)] | length) local, \([.apt.files[] | select(.role=="source")] | length) source file(s), \([.apt.files[] | select(.role=="keyring")] | length) key(s)",
       "  Flatpak : \([.flatpak.refs[] | select(.kind=="app")] | length) app(s), \(.flatpak.remotes | length) remote(s)",
@@ -958,6 +959,17 @@ Options:
       --to-system         Install the per-user items for all users: tarball apps in
                           /opt, AppImages in /opt/AppImages, menu entries in
                           /usr/local/share/applications, Flatpaks with --system
+      --target DESKTOP    Desktop of this machine (kde gnome xfce lxqt mate cinnamon
+                          lxde fluxbox openbox icewm jwm niri, or none): no
+                          confirmation. Default: detected and shown for confirmation
+      --desktop-filter M  normal (default): leave out APT packages that belong to
+                          or need the libraries of another desktop (KDE, GNOME,
+                          Xfce, LXQt, MATE, Cinnamon); strict: also packages
+                          needing Qt on a GTK desktop; off: no filter
+      --no-desktop-filter Same as --desktop-filter off
+      --max-deps MB       Leave out packages that would add more than MB of new
+                          dependencies (default $LIGHT_MAX_MB on light desktops:
+                          LXDE, Fluxbox, Openbox, IceWM, JWM, niri; 0 = no limit)
       --no-tui            Plain questions instead of whiptail checklists
   -h, --help              This help
 EOF
@@ -1114,6 +1126,181 @@ restore_repos() {
 }
 
 #------------------------------------------------------------------------------
+# Desktop environments: detection and restore filter
+#   id | name | packages that identify it | session process | weight | toolkit
+#------------------------------------------------------------------------------
+DESKTOPS=(
+    'kde|KDE Plasma|plasma-workspace plasma-desktop|plasmashell|heavy|qt'
+    'gnome|GNOME|gnome-shell|gnome-shell|heavy|gtk'
+    'xfce|Xfce|xfce4-session|xfce4-session|heavy|gtk'
+    'lxqt|LXQt|lxqt-session|lxqt-session|heavy|qt'
+    'mate|MATE|mate-session-manager|mate-session|heavy|gtk'
+    'cinnamon|Cinnamon|cinnamon|cinnamon-session|heavy|gtk'
+    'lxde|LXDE|lxsession lxde-core|lxsession|light|gtk'
+    'fluxbox|Fluxbox|fluxbox|fluxbox|light|gtk'
+    'openbox|Openbox|openbox|openbox|light|gtk'
+    'icewm|IceWM|icewm|icewm|light|gtk'
+    'jwm|JWM|jwm|jwm|light|gtk'
+    'niri|niri|niri|niri|light|gtk'
+)
+# Packages (names, ERE) that belong to each heavy desktop or its libraries
+declare -A DESK_RE=(
+    [kde]='^(libkf5|libkf6|kf6-|libkpim|plasma-|libplasma|kwin|libkwin|kde-|kdelibs|libkdecorations|breeze|libbreeze|dolphin$|konsole$|systemsettings|kded|frameworkintegration|kio$|kio-|libkworkspace|libkscreen|baloo|libkuserfeedback|kpackage|kwayland|libkwayland|libkactivities|plasma-activities|kactivitymanagerd|kirigami|libkirigami|qml-module-org-kde|qml6-module-org-kde|polkit-kde|sddm-theme-breeze)'
+    [gnome]='^(gnome-shell|gnome-session|mutter|libmutter|gnome-control-center|nautilus|libnautilus|gnome-settings-daemon|evolution-data-server|libgnome-|gnome-desktop|libgnome-desktop|gjs$|libgjs|libgweather|gnome-online-accounts|libgoa|tracker|libtracker|localsearch|tinysparql|gnome-keyring$)'
+    [xfce]='^(xfce4|libxfce4|xfwm4|xfdesktop4|thunar|libthunarx|xfconf|libxfconf|garcon|libgarcon|exo-utils|libexo)'
+    [lxqt]='^(lxqt|liblxqt|pcmanfm-qt|libfm-qt|lximage-qt|qterminal|lxqt-)'
+    [mate]='^(mate-|libmate|caja|libcaja|marco|libmarco)'
+    [cinnamon]='^(cinnamon|muffin|libmuffin|nemo|libnemo|libcinnamon|cjs$|libcjs)'
+)
+QT_RE='^(libqt5|libqt6|qt5-|qt6-|qml-module|qml6-module|qtwayland)'
+LIGHT_MAX_MB=150     # default dependency limit for light desktops
+
+desk_field() {  # id field-number
+    local e
+    for e in "${DESKTOPS[@]}"; do
+        [[ ${e%%|*} == "$1" ]] && { cut -d'|' -f"$2" <<<"$e"; return 0; }
+    done
+    return 1
+}
+desk_name() { [[ $1 == none ]] && { echo "no filter"; return; }; desk_field "$1" 2 || echo "${1:-unknown}"; }
+
+# detect_desktop [PKGLIST-FILE]: id of the desktop of this machine (running
+# session first, then installed packages) or of a list of package names
+detect_desktop() {
+    local list=${1:-} e id pkgs proc p
+    if [[ -z $list ]]; then
+        for e in "${DESKTOPS[@]}"; do
+            IFS='|' read -r id _ _ proc _ _ <<<"$e"
+            pgrep -x "$proc" >/dev/null 2>&1 && { echo "$id"; return 0; }
+        done
+    fi
+    for e in "${DESKTOPS[@]}"; do
+        IFS='|' read -r id _ pkgs _ _ _ <<<"$e"
+        for p in $pkgs; do
+            if [[ -n $list ]]; then grep -qxF -- "$p" "$list" && { echo "$id"; return 0; }
+            else dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^ii' && { echo "$id"; return 0; }
+            fi
+        done
+    done
+    echo unknown
+}
+
+# choose_target: sets TARGET_DESKTOP (asks for confirmation when interactive)
+choose_target() {
+    local detected=$1 e id name
+    if [[ -n $TARGET_DESKTOP ]]; then
+        [[ $TARGET_DESKTOP == none ]] || desk_field "$TARGET_DESKTOP" 1 >/dev/null \
+            || die "--target: unknown desktop '$TARGET_DESKTOP' (valid: $(for e in "${DESKTOPS[@]}"; do printf '%s ' "${e%%|*}"; done)none)"
+        return
+    fi
+    TARGET_DESKTOP=$detected
+    [[ $detected == unknown ]] && TARGET_DESKTOP=none
+    if [[ -n $ASSUME_YES || ! -t 0 ]]; then return; fi
+    if have whiptail && [[ -z $NO_TUI ]]; then
+        local args=() out
+        for e in "${DESKTOPS[@]}"; do
+            IFS='|' read -r id name _ _ _ _ <<<"$e"
+            args+=("$id" "$name$([[ $id == "$detected" ]] && echo '   (detected)')" "$([[ $id == "$TARGET_DESKTOP" ]] && echo on || echo off)")
+        done
+        args+=(none "No filter: restore every package" "$([[ $TARGET_DESKTOP == none ]] && echo on || echo off)")
+        out=$(whiptail --title "Desktop of this machine" --radiolist \
+            "Detected: $(desk_name "$detected"). Packages that need another desktop will be left out." \
+            22 72 13 "${args[@]}" 3>&1 1>&2 2>&3) && TARGET_DESKTOP=$out
+    else
+        local a
+        read -r -p "  Desktop of this machine: $(desk_name "$TARGET_DESKTOP"). Enter to confirm, or type another (kde xfce lxde fluxbox ... none): " a </dev/tty
+        if [[ -n $a ]]; then
+            if [[ $a == none ]] || desk_field "$a" 1 >/dev/null; then TARGET_DESKTOP=$a; else warn "Unknown desktop '$a': keeping $(desk_name "$TARGET_DESKTOP")"; fi
+        fi
+    fi
+}
+
+# desktop_filter PKG...: splits into KEPT_PKGS and EXCLUDED (pkg<TAB>reason)
+desktop_filter() {
+    KEPT_PKGS=() EXCLUDED=()
+    local t=$TARGET_DESKTOP
+    if [[ $t == none || $DESKTOP_FILTER == off ]]; then KEPT_PKGS=("$@"); return; fi
+    local tool weight max foreign_re="" d
+    tool=$(desk_field "$t" 6); weight=$(desk_field "$t" 5)
+    max=$MAX_DEPS_MB
+    [[ -z $max && $weight == light ]] && max=$LIGHT_MAX_MB
+    for d in "${!DESK_RE[@]}"; do
+        [[ $d == "$t" ]] && continue
+        foreign_re+="${foreign_re:+|}(${DESK_RE[$d]})"
+    done
+    local strict=""
+    [[ $DESKTOP_FILTER == strict && $tool != qt ]] && strict=1
+
+    local p n=0 total=$# new hits reason kb
+    for p in "$@"; do
+        ((n++))
+        [[ -t 2 ]] && printf '\r  %s::%s checking dependencies %d/%d ' "$C_C" "$C_0" "$n" "$total" >&2
+        reason=""
+        # the package itself belongs to another desktop
+        if [[ ${p%%:*} =~ $foreign_re ]]; then
+            reason="part of another desktop ($(desk_of "${p%%:*}"))"
+        else
+            new=$(LC_ALL=C apt-get -s -o Debug::NoLocking=1 install "$p" 2>/dev/null | awk '/^Inst /{print $2}')
+            if [[ -n $new ]]; then
+                hits=$(grep -E "$foreign_re" <<<"$new" | head -n 4 | tr '\n' ' ')
+                if [[ -n $hits ]]; then
+                    reason="needs $(desk_of "$(head -n1 <<<"$hits" | cut -d' ' -f1)") libraries: ${hits% }$( (( $(grep -cE "$foreign_re" <<<"$new") > 4 )) && echo ' ...')"
+                elif [[ -n $strict ]] && hits=$(grep -E "$QT_RE" <<<"$new" | head -n 3 | tr '\n' ' ') && [[ -n $hits ]]; then
+                    reason="needs Qt: ${hits% } ..."
+                elif [[ -n $max && $max -gt 0 ]]; then
+                    # shellcheck disable=SC2086
+                    kb=$(apt-cache show --no-all-versions $new 2>/dev/null | awk '/^Installed-Size:/{s+=$2} END{print s+0}')
+                    (( kb / 1024 > max )) && reason="would add $((kb / 1024)) MB of dependencies ($(wc -l <<<"$new") packages, limit $max MB)"
+                fi
+            fi
+        fi
+        if [[ -n $reason ]]; then EXCLUDED+=("$p"$'\t'"$reason"); else KEPT_PKGS+=("$p"); fi
+    done
+    [[ -t 2 ]] && printf '\r%*s\r' 60 '' >&2
+    return 0
+}
+
+desk_of() {  # package name -> desktop name owning it
+    local d
+    for d in "${!DESK_RE[@]}"; do
+        [[ $1 =~ ${DESK_RE[$d]} ]] && { desk_name "$d"; return; }
+    done
+    echo "another desktop"
+}
+
+# Show what the filter left out; interactively, let the user take some back
+review_excluded() {
+    (( ${#EXCLUDED[@]} )) || return 0
+    local e p r
+    warn "${#EXCLUDED[@]} package(s) left out for $(desk_name "$TARGET_DESKTOP"):"
+    for e in "${EXCLUDED[@]}"; do
+        printf '    - %-32s %s\n' "${e%%$'\t'*}" "${e#*$'\t'}" >&2
+    done
+    if [[ -z $ASSUME_YES && -t 0 ]]; then
+        ITEM_KEYS=() ITEM_DESC=() ITEM_ON=()
+        for e in "${EXCLUDED[@]}"; do
+            p=${e%%$'\t'*} r=${e#*$'\t'}
+            ITEM_KEYS+=("$p"); ITEM_DESC+=("${r:0:60}"); ITEM_ON+=(off)
+        done
+        choose_items "Install anyway? (left out by the desktop filter)"
+        if (( ${#SELECTED[@]} )); then
+            KEPT_PKGS+=("${SELECTED[@]}")
+            local keep=() s
+            for e in "${EXCLUDED[@]}"; do
+                p=${e%%$'\t'*}
+                for s in "${SELECTED[@]}"; do [[ $s == "$p" ]] && continue 2; done
+                keep+=("$e")
+            done
+            EXCLUDED=("${keep[@]}")
+            ok "${#SELECTED[@]} package(s) taken back: ${SELECTED[*]}"
+        fi
+    fi
+    for e in "${EXCLUDED[@]}"; do
+        REPORT+=("APT (desktop filter, $(desk_name "$TARGET_DESKTOP")): ${e%%$'\t'*} not installed - ${e#*$'\t'}")
+    done
+}
+
+#------------------------------------------------------------------------------
 apt_install_list() {  # pkgs...
     local -a opts=(-y)
     [[ -n $ASSUME_YES ]] && export DEBIAN_FRONTEND=noninteractive
@@ -1154,6 +1341,14 @@ restore_apt() {
     ok "$(wc -l < "$d/wanted.txt") manual packages in the snapshot: $(( $(wc -l < "$d/wanted.txt") - ${#install[@]} - ${#missing[@]} )) already installed, ${#install[@]} to install"
     if (( ${#missing[@]} )); then
         todo "APT: ${#missing[@]} package(s) not available in the configured repositories: ${missing[*]}"
+    fi
+    if (( ${#install[@]} )) && [[ $TARGET_DESKTOP != none && $DESKTOP_FILTER != off ]]; then
+        local lim=$MAX_DEPS_MB
+        [[ -z $lim && $(desk_field "$TARGET_DESKTOP" 5) == light ]] && lim=$LIGHT_MAX_MB
+        info "Desktop filter: $(desk_name "$TARGET_DESKTOP") ($DESKTOP_FILTER$( [[ -n $lim && $lim != 0 ]] && echo ", dependency limit $lim MB")): checking ${#install[@]} package(s)"
+        desktop_filter "${install[@]}"
+        review_excluded
+        install=("${KEPT_PKGS[@]}")
     fi
     if (( ${#install[@]} )); then
         info "Installing: ${install[*]}"
@@ -1540,6 +1735,7 @@ restore_desktop() {
 cmd_restore() {
     local src="" only="" skipl=""
     ASSUME_YES="" OVERWRITE="" NO_TUI="" LANG_OVERRIDE="" PREFER_STORED=""
+    TARGET_DESKTOP="" DESKTOP_FILTER=normal MAX_DEPS_MB=""
     while (( $# )); do
         case $1 in
             --only)       only=$2; shift ;;
@@ -1551,6 +1747,11 @@ cmd_restore() {
             --lang)       LANG_OVERRIDE=$2; shift ;;
             --prefer-stored) PREFER_STORED=1 ;;
             --to-system)  TO_SYSTEM=1 ;;
+            --target)     TARGET_DESKTOP=$2; shift ;;
+            --desktop-filter) DESKTOP_FILTER=$2; shift
+                          [[ $DESKTOP_FILTER =~ ^(normal|strict|off)$ ]] || die "--desktop-filter: normal, strict or off" ;;
+            --no-desktop-filter) DESKTOP_FILTER=off ;;
+            --max-deps)   MAX_DEPS_MB=$2; shift; [[ $MAX_DEPS_MB =~ ^[0-9]+$ ]] || die "--max-deps: size in MB (0 = no limit)" ;;
             --no-tui)     NO_TUI=1 ;;
             -h|--help)    usage_restore; exit 0 ;;
             -*) die "restore: unknown option: $1" ;;
@@ -1583,6 +1784,20 @@ cmd_restore() {
     else
         is_root || warn "Not running as root: only the per-user items of $(id -un) can be restored."
         setup_user_map
+    fi
+
+    if want apt && [[ $DESKTOP_FILTER != off ]]; then
+        local src_desk det
+        src_desk=$(jqm '.system.desktop // ""')
+        if [[ -z $src_desk ]]; then
+            jqm '.apt.installed[].name' > "$WORK/src-pkgs.txt"
+            src_desk=$(detect_desktop "$WORK/src-pkgs.txt")
+        fi
+        det=$(detect_desktop)
+        choose_target "$det"
+        info "Desktop: snapshot $(desk_name "$src_desk") -> this machine $(desk_name "$TARGET_DESKTOP")"
+    else
+        TARGET_DESKTOP=none
     fi
 
     want repos     && restore_repos

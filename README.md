@@ -292,6 +292,19 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
 - Packages that do not exist in the configured repositories are skipped and reported.
 - Firefox/Thunderbird are downloaded again (latest version of the same channel and
   language) from `download.mozilla.org`; `--prefer-stored` uses the stored copy instead.
+- **Desktop filter**: the desktop of this machine is detected (running session, then
+  installed packages) and shown for confirmation — e.g. a snapshot of MX KDE restored on
+  MX Xfce or MX Fluxbox. Before installing, every APT package is simulated with
+  `apt-get -s`: a package that belongs to another desktop (Plasma, KWin, Dolphin, Thunar…)
+  or would pull its libraries (KDE Frameworks `libkf5*`/`libkf6*`, GNOME, Xfce, LXQt,
+  MATE, Cinnamon) is left out. On light desktops (LXDE, Fluxbox, Openbox, IceWM, JWM, niri)
+  a package that would add more than 150 MB of new dependencies is left out too.
+  The excluded packages are listed with the reason and, interactively, you can take some
+  back from a checklist; the rest goes into the final report.
+  `--target fluxbox` skips detection and confirmation (`--target none` = no filter),
+  `--desktop-filter strict` also leaves out Qt applications (e.g. VLC) on GTK desktops,
+  `--desktop-filter off` disables it, `--max-deps MB` changes the dependency limit.
+  Flatpaks are not filtered: they bring their own runtimes.
 - Different user name on the new machine: `--map daniele:dan`. Paths inside the
   home are moved accordingly (also inside `.desktop` files).
 - **`--to-system`**: what was installed for a user is installed for everybody —
@@ -310,6 +323,7 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
 | `-n` / `--dry-run` | print the commands, change nothing |
 | `--map OLD:NEW` | user mapping (repeatable) |
 | `--to-system` | install per-user items system-wide |
+| `--target DESKTOP` / `--desktop-filter normal\|strict\|off` / `--max-deps MB` | desktop filter (see above) |
 | `--lang it` | language of the Mozilla downloads |
 | `--no-tui` | plain y/n questions instead of whiptail |
 

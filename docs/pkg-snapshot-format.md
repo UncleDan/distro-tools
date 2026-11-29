@@ -40,7 +40,8 @@ belong to a user has `scope` (`system` or `user`) and `user` (empty for system).
     "pretty_name": "MX 25.2 ...", "debian_version": "13.2",
     "mx_version": "MX-25.2_KDE_x64 Infinity ...",   // "" if not MX
     "architecture": "amd64", "foreign_architectures": ["i386"],
-    "kernel": "6.12.48+deb13-amd64", "init": "systemd", "lang": "it_IT.UTF-8"
+    "kernel": "6.12.48+deb13-amd64", "init": "systemd", "lang": "it_IT.UTF-8",
+    "desktop": "kde"   // kde gnome xfce lxqt mate cinnamon lxde fluxbox openbox icewm jwm niri unknown
   },
 
   "users": [ { "name": "daniele", "home": "/home/daniele", "uid": 1000 } ],
