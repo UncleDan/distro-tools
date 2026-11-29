@@ -9,6 +9,7 @@ them depends on the others — copy just the one you need.
 | `repo-sync.sh` | copies APT repositories and their signing keys between machines |
 | `rename-distro.sh` | changes the name a Linux install reports about itself |
 | `clean-cache.sh` | clears caches and regenerable data, for one user or all of them |
+| `app-install.sh` | installs Firefox, Thunderbird, Zen, Chrome, TeamViewer, Avidemux, pCloud, Invoicex… from the official repository, else AppImage, else tarball |
 | `install-scripts.sh` | symlinks the others into `/usr/local/bin` so they run from anywhere |
 
 ---
@@ -356,6 +357,50 @@ default (`filters`) applies without asking.
   deletes and only reports the sizes.
 - Only deletions happen — no file is created in anyone's home, so ownership
   is never disturbed.
+
+---
+
+# app-install.sh
+
+Installs applications **preferably from their official APT repository**, then from the
+official `.deb`, then as **AppImage**, and only as a last resort from a tarball.
+No Flatpak, no Snap.
+
+```bash
+sudo ./app-install.sh                        # checklist (not installed apps pre-selected)
+sudo ./app-install.sh firefox thunderbird zen
+sudo ./app-install.sh zen:tarball            # force a method
+./app-install.sh --list                      # what is installed and how
+sudo ./app-install.sh --dry-run --all        # see what it would do
+```
+
+| App | Methods, in order | Notes |
+|---|---|---|
+| Firefox | Mozilla APT repo → tarball | release version, not ESR; pin 1000 on `packages.mozilla.org`; language pack (`firefox-l10n-it`); offers to remove `firefox-esr` |
+| Thunderbird | Mozilla APT repo (`thunderbird-deb`) → tarball | same repository and pin as Firefox |
+| Zen Browser | AppImage (GitHub latest) → tarball | `libfuse2t64`, `zsync` for updates |
+| Google Chrome | official `.deb` | the package adds Google's repository itself (amd64 only) |
+| TeamViewer | official `.deb` | the package adds TeamViewer's repository itself |
+| Avidemux | configured repos (e.g. MX) → AppImage (SourceForge) | |
+| pCloud | AppImage downloaded by hand | no stable direct link: put it in `~/Downloads` (or `--file pcloud=PATH`) |
+| Invoicex | package downloaded by hand → configured repos | `.zip`/`.tar.gz` → `/opt/invoicex` (writable by you), `.deb`, or installer `.sh`; installs `default-jre` |
+| Claude Desktop | Anthropic APT repo | key fingerprint checked |
+| VS Code | Microsoft APT repo | |
+| VSCodium | VSCodium APT repo | |
+
+- AppImages go to `/opt/AppImages/<Name>.AppImage`, with a link in `/usr/local/bin`,
+  a menu entry and the icon taken from the AppImage; tarballs go to `/opt/<app>`.
+  `--user` uses `~/Applications`, `~/.local/opt`, `~/.local/bin` instead.
+- Repositories are written in deb822 format (`/etc/apt/sources.list.d/*.sources`) with the
+  keys in `/etc/apt/keyrings`; an existing repository for the same URL is reused.
+- Options: `--all`, `--list`, `--file ID=PATH`, `--user`, `--lang it`, `--force`, `-y`,
+  `--dry-run`, `--no-tui`.
+
+## Notes
+
+- The checklist uses `whiptail` (plain y/n questions when it is missing or with
+  `--no-tui`).
+- After `install-scripts.sh` it can be called simply as `app-install`.
 
 ---
 
