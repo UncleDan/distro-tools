@@ -1,0 +1,5 @@
+APT (desktop filter, LXDE): gimp not installed - would add 400 MB of dependencies (3 packages, limit 150 MB)
+APT (desktop filter, LXDE): kdeconnect not installed - needs KDE Plasma libraries: libkf5coreaddons5 libkf5i18n5
+APT (desktop filter, LXDE): okular not installed - needs KDE Plasma libraries: libkf6parts6
+APT (desktop filter, LXDE): plasma-desktop not installed - part of another desktop (KDE Plasma)
+APT (desktop filter, LXDE): thunar not installed - part of another desktop (Xfce)

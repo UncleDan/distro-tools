@@ -7,6 +7,7 @@ them depends on the others — copy just the one you need.
 | Script | What it does |
 |---|---|
 | `repo-sync.sh` | copies APT repositories and their signing keys between machines |
+| `pkg-snapshot.sh` | saves, restores and compares everything installed (APT, repositories and keys, Flatpak, Snap, AppImages, tarballs) and turns it into an MX respin |
 | `rename-distro.sh` | changes the name a Linux install reports about itself |
 | `clean-cache.sh` | clears caches and regenerable data, for one user or all of them |
 | `install-scripts.sh` | symlinks the others into `/usr/local/bin` so they run from anywhere |
@@ -138,10 +139,12 @@ distro-tools/
     │       ├── repo.list
     │       ├── manifest
     │       └── keys/claude-desktop-archive-keyring.asc
-    └── rename/                     # rename-distro.sh
-        └── 20260809-104911/
-            ├── etc/{issue,issue.net,lsb-release}
-            └── usr/lib/os-release
+    ├── rename/                     # rename-distro.sh
+    │   └── 20260809-104911/
+    │       ├── etc/{issue,issue.net,lsb-release}
+    │       └── usr/lib/os-release
+    └── snapshot/                   # pkg-snapshot.sh
+        └── pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
 ```
 
 ## Adding a repository
@@ -167,6 +170,229 @@ optional — leave them empty and that repository will simply be reported as
   Without them the script still works, only verification is unavailable.
 - Colours are disabled automatically when the output is not a terminal, or
   when `NO_COLOR` is set.
+
+---
+
+# pkg-snapshot.sh
+
+Save, restore and turn into an MX Linux respin **everything that is installed** on a
+Debian or MX Linux system — not only APT packages.
+
+| What | Saved | Restored | In the ISO |
+|---|---|---|---|
+| APT packages (manual ones, holds) | ✓ | ✓ | `package.list` |
+| Packages installed from local `.deb` files | listed, `--with-debs` stores them | ✓ if stored | `Deb/<flavour>/` |
+| APT repositories (`.list` and `.sources`) | ✓ | ✓ (checklist) | `squashfs/etc/apt/…` |
+| Signing keys (`Signed-By`, `keyrings`, `trusted.gpg.d`) | ✓ | ✓ | ✓ |
+| Pinning (`preferences.d`), `apt.conf.d` snippets | ✓ | ✓ (conf off by default) | pinning only |
+| Foreign architectures (e.g. `i386`) | ✓ | ✓ | – |
+| Flatpak remotes + apps + runtimes, **system and per user** | ✓ (with remote keys) | ✓ | installed at first boot |
+| Snap | ✓ | ✓ (if snapd is installed) | – |
+| AppImages, **system and per user** (pCloud, Avidemux, …) | ✓ stored unless they can be re-downloaded | ✓ | `/opt/AppImages` |
+| Firefox, Thunderbird, **Zen** from tarballs (`/opt`, `~/.local/opt`, `~/.tarball-installations`, …) | ✓ product/version/channel/language | downloaded again | downloaded into `/opt` |
+| Known apps in a folder (**Invoicex**) | ✓ folder stored | ✓ + required packages (Java) | `/opt/<app>` |
+| Other tarball apps in `/opt`, `/usr/local` | listed, `--with-opt` stores them | ✓ if stored | ✓ if stored |
+| Menu entries (`.desktop`), autostart entries, icons, launcher links and scripts | ✓ | ✓ | ✓ |
+| User profiles (Firefox, Thunderbird, settings…) | *planned:* `--with-profiles` | | |
+
+The snapshot is a **JSON manifest** plus the raw files it refers to, in a `.tgz`
+(default) or `.7z` archive. The format is documented in [docs/pkg-snapshot-format.md](docs/pkg-snapshot-format.md).
+
+## Requirements
+
+Requirements: `bash`, `dpkg`/`apt` (always present), `jq` to read snapshots
+(installed automatically by `restore` when missing), optional `whiptail`
+(checklists), `curl` or `wget` (Mozilla downloads), `7zip` for `--7z`,
+`dpkg-repack` for `--with-debs`.
+
+## Usage
+
+### 1. Save
+
+```bash
+sudo ./pkg-snapshot.sh save                      # -> data/snapshot/pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
+sudo ./pkg-snapshot.sh save --all-data -o /media/usb   # also AppImages, /opt apps, local .debs
+```
+
+Run it with `sudo` to include every user and every system file; without root it
+saves only the current user plus the readable system parts.
+
+| Option | |
+|---|---|
+| `-o DIR` / `-n NAME` | output directory (default `data/snapshot/` next to the script) / archive name |
+| `--7z` | `.7z` instead of `.tgz` |
+| `-u daniele,anna` / `--no-users` | only some users / system items only |
+| `--appimages auto\|all\|none` | AppImage files to store (default `auto`: those that cannot be downloaded again) |
+| `--with-opt` / `--no-opt` | store all the `/opt`-like folders / none (default: only known apps such as Invoicex) |
+| `--with-debs` | store the local `.deb` packages (dpkg-repack) |
+| `--all-data` | `--appimages all --with-opt --with-debs` |
+
+### Known applications
+
+Some applications are recognised by name and handled specially:
+
+| App | Usually installed as | Save | Restore / ISO |
+|---|---|---|---|
+| Zen Browser | tarball in `~/.tarball-installations/zen` (+ `~/.local/bin/zen`), AppImage or Flatpak | listed | latest release downloaded from GitHub |
+| Firefox, Thunderbird | tarball | listed (product, channel, language) | latest of the same channel from download.mozilla.org |
+| pCloud | AppImage (often `~/pcloud`) + autostart entry | AppImage stored | copied back; `libfuse2t64` installed |
+| Avidemux | AppImage | stored | copied back; `libfuse2t64` installed |
+| Invoicex | Java folder (e.g. `~/invoicex`, `/opt/invoicex`) | folder stored | copied back; `default-jre` installed |
+
+Add your own in `~/.config/pkg-snapshot/catalog.conf`, one per line:
+`name-regex|key|direct-AppImage-URL|web page|needed APT packages` — e.g.
+`^kdenlive|kdenlive|||` to always store Kdenlive, or
+`^myapp|myapp||https://example.com|default-jre`. With a direct URL
+(`%ARCH%` = `x86_64`/`aarch64`) the AppImage is downloaded again instead of stored.
+
+### 2. Look inside
+
+```bash
+./pkg-snapshot.sh show snapshot.tgz              # summary
+./pkg-snapshot.sh show snapshot.tgz --packages   # manually installed APT packages
+./pkg-snapshot.sh show snapshot.tgz --json       # the whole manifest
+```
+
+### 3. What did I add or remove? (`diff`)
+
+```bash
+./pkg-snapshot.sh diff mx-default.tgz mx-mine.tgz          # stock MX vs my MX
+./pkg-snapshot.sh diff old-pc.tgz                          # snapshot vs this machine now
+./pkg-snapshot.sh diff build-iso-mx/Template/mxkde         # the mxkde template vs this machine
+./pkg-snapshot.sh diff a.tgz b.tgz --removed -f md -o removed.md
+```
+
+```
+== Added (3) ==
+  + [flatpak]  org.videolan.VLC            system        (channel change: was apt)
+  + [appimage] pcloud                      user daniele /home/daniele/pcloud
+  + [tarball]  Zen                         user daniele /home/daniele/.tarball-installations/zen (1.17b)
+== Removed (1) ==
+  - [apt]      vlc                         3.0.21-1      (channel change: now flatpak)
+```
+
+Channels: `apt`, `flatpak`, `snap`, `appimage`, `tarball`, `repo` (APT source files).
+APT compares the manually installed packages (a package that became a dependency is not
+"removed"); `--all-packages` compares everything. Options: `--added`, `--removed`,
+`--channel apt,flatpak`, `-f text|md|csv|json`, `-o FILE`. `OLD`/`NEW` can be a snapshot,
+`system` (default for `NEW`) or a build-iso-mx template directory.
+
+### 4. Restore on another machine (or after a reinstall)
+
+```bash
+sudo ./pkg-snapshot.sh restore snapshot.tgz --dry-run    # see what would happen
+sudo ./pkg-snapshot.sh restore snapshot.tgz              # do it
+```
+
+Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, `desktop`.
+
+- Repository files and keys are offered in a **checklist**: new files are pre-selected,
+  files that differ from the current ones are not (use `--overwrite` to pre-select them).
+  Replaced files are backed up in `/var/backups/pkg-snapshot/<date>/`.
+- Packages that do not exist in the configured repositories are skipped and reported.
+- Firefox/Thunderbird are downloaded again (latest version of the same channel and
+  language) from `download.mozilla.org`; `--prefer-stored` uses the stored copy instead.
+- **Desktop filter**: the desktop of this machine is detected (running session, then
+  installed packages) and shown for confirmation — e.g. a snapshot of MX KDE restored on
+  MX Xfce or MX Fluxbox. Before installing, every APT package is simulated with
+  `apt-get -s`: a package that belongs to another desktop (Plasma, KWin, Dolphin, Thunar…)
+  or would pull its libraries (KDE Frameworks `libkf5*`/`libkf6*`, GNOME, Xfce, LXQt,
+  MATE, Cinnamon) is left out. On light desktops (LXDE, Fluxbox, Openbox, IceWM, JWM, niri)
+  a package that would add more than 150 MB of new dependencies is left out too.
+  The excluded packages are listed with the reason and, interactively, you can take some
+  back from a checklist; the rest goes into the final report.
+  `--target fluxbox` skips detection and confirmation (`--target none` = no filter),
+  `--desktop-filter strict` also leaves out Qt applications (e.g. VLC) on GTK desktops,
+  `--desktop-filter off` disables it, `--max-deps MB` sets the dependency limit on any
+  desktop and **`--no-max-deps`** (or `--max-deps 0`/`none`) removes it, also on light
+  desktops and with `-y`, keeping the rest of the filter. Without them, an interactive run
+  asks right after the desktop confirmation, with an explicit **No limit** choice next to
+  the proposed one (150 MB on light desktops, no limit elsewhere) and another value; in
+  plain mode type a number, or `none`.
+  Flatpaks are not filtered: they bring their own runtimes.
+- Different user name on the new machine: `--map daniele:dan`. Paths inside the
+  home are moved accordingly (also inside `.desktop` files).
+- **`--to-system`**: what was installed for a user is installed for everybody —
+  tarball apps in `/opt/<app>`, AppImages in `/opt/AppImages`, menu entries in
+  `/usr/local/share/applications`, autostart entries in `/etc/xdg/autostart`, launchers in
+  `/usr/local/bin`, per-user Flatpaks with `--system`; paths inside menu entries and
+  launcher scripts are rewritten (e.g. `~/.tarball-installations/zen/zen` → `/opt/zen/zen`).
+- Everything that could not be done is listed at the end and saved in
+  `pkg-snapshot-restore_<date>.txt`.
+
+| Option | |
+|---|---|
+| `--only repos,apt` / `--skip snap` | choose sections |
+| `-y` / `--yes` | no questions, default choices |
+| `--overwrite` | also replace existing files that differ |
+| `-n` / `--dry-run` | print the commands, change nothing |
+| `--map OLD:NEW` | user mapping (repeatable) |
+| `--to-system` | install per-user items system-wide |
+| `--target DESKTOP` / `--desktop-filter normal\|strict\|off` / `--max-deps MB` / `--no-max-deps` | desktop filter (see above) |
+| `--lang it` | language of the Mozilla downloads |
+| `--no-tui` | plain y/n questions instead of whiptail |
+
+> Restoring a snapshot taken on MX onto plain Debian (or vice versa) works, but
+> check the repository checklist: MX repositories on Debian are usually not what you want.
+
+### 5. Build an MX ISO with the same software (build-iso-mx)
+
+```bash
+git clone https://github.com/MX-Linux/build-iso-mx.git   # or your fork / the 25.2 tag
+./pkg-snapshot.sh iso snapshot.tgz --build-iso ./build-iso-mx --base mxkde --name mxkde-custom
+cd build-iso-mx && sudo ./build-iso --user-default defaults-mxkde-custom
+```
+
+What `iso` creates in your build-iso-mx clone:
+
+- `Template/mxkde-custom/` — a copy of `Template/mxkde/` (build-iso-mx does not inherit
+  between MX templates, so the new flavour is a full copy) plus:
+  - `package.list`: the manually installed packages that the base does not already
+    have (kernels excluded, local packages excluded), in a marked block at the end;
+  - `remove.list`: base removals of packages you have installed are commented out
+    (`# kept by pkg-snapshot`); packages of the base that were **not** on your system
+    are appended **commented out** for you to review (`--active-removals` to enable them;
+    live-system and installer packages are never proposed);
+  - `squashfs/`: third-party repositories and their keys (official Debian/MX sources
+    are skipped, the template already has them), pinning, Mozilla apps downloaded
+    into `/opt`, stored AppImages and `/opt` apps, menu entries, icons, launcher links.
+    Per-user items become system-wide (`/opt/AppImages`, `/opt/<app>`,
+    `/usr/local/share/applications`);
+  - Flatpak: `/usr/local/sbin/pkg-snapshot-flatpak-firstboot` started by an
+    `@reboot` cron job (works with both sysvinit and systemd); it waits for the network,
+    adds the remotes and installs the apps system-wide once, on the installed system
+    (`--flatpak-live` to run it in the live session too);
+  - `PKG-SNAPSHOT-NOTES.txt` with what still needs attention.
+- `Input/defaults-mxkde-custom` — copy of the defaults file of the base
+  (`ISO_FLAV` changed).
+- `Deb/mxkde-custom/` — the local `.deb` packages stored with `--with-debs`.
+
+The template squashfs overlay is copied into the chroot **before** the packages are
+installed, so the extra repositories are already available when `package.list` is processed.
+
+Removed packages: `iso` only knows what is installed on the snapshot machine compared
+to the base template. To find what you removed from a stock MX, compare snapshots of a
+default and of your customised installation (`show --packages` on both + `diff`).
+
+## Typical workflow
+
+```bash
+# on the old machine
+sudo ./pkg-snapshot.sh save --all-data -o /media/usb
+# on the new one, after installing MX
+sudo ./pkg-snapshot.sh restore /media/usb/pkg-snapshot_old-pc_20261128-1945.tgz
+```
+
+## Roadmap
+
+- `--with-profiles`: save/restore user profiles (Firefox, Thunderbird, KDE/Xfce settings…)
+  as optional sections of the same archive (`profiles` is already reserved in the manifest).
+
+## Notes
+
+- Unlike the other scripts, the checklists use `whiptail` (plain y/n questions
+  when it is missing or with `--no-tui`).
+- After `install-scripts.sh` it can be called simply as `pkg-snapshot`.
 
 ---
 
