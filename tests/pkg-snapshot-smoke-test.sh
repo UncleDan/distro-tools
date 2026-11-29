@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot-smoke-test.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.1 - 2026-11-28 20-06-30
+# pkg-snapshot-smoke-test.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 09-51-07
 #
 # Quick non destructive checks: syntax, shellcheck (if installed), save into a
 # temporary directory, show, restore --dry-run --yes.

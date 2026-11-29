@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.1 - 2026-11-28 20-06-30
+# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 09-51-07
 #
 # Save, restore and turn into an MX respin everything that is installed on a
 # Debian / MX Linux system: APT packages, APT repositories and signing keys,
@@ -14,10 +14,15 @@
 set -o pipefail
 shopt -s nullglob
 
-VERSION="1.1"
+VERSION="26.11"
 FORMAT_VERSION=1
 PROG="pkg-snapshot"
 ME=${0##*/}
+
+# Resolve symlinks (install-scripts.sh links this file into /usr/local/bin),
+# so the default output folder is data/snapshot/ next to the real script.
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 
 #------------------------------------------------------------------------------
 # Output helpers
@@ -194,7 +199,7 @@ Create a snapshot of the software installed on this machine.
 Run it with sudo to include every user and all system files.
 
 Options:
-  -o, --output DIR     Where to write the archive (default: current directory)
+  -o, --output DIR     Where to write the archive (default: data/snapshot/ next to the script)
   -n, --name NAME      Archive base name (default: pkg-snapshot_<host>_<date>)
       --7z             Pack as .7z instead of .tgz (needs 7z / 7zz)
   -u, --users LIST     Only these users (comma separated). Default: all human users
@@ -214,7 +219,7 @@ EOF
 }
 
 cmd_save() {
-    local outdir=$PWD name="" use7z="" users_filter="" no_users=""
+    local outdir="" name="" use7z="" users_filter="" no_users=""
     local keep=""
     APPIMAGE_MODE=auto OPT_MODE=auto WITH_DEBS="" WITH_PROFILES=""
     while (( $# )); do
@@ -240,6 +245,14 @@ cmd_save() {
     done
 
     have dpkg-query || die "This does not look like a Debian based system (dpkg-query missing)"
+    if [[ -z $outdir ]]; then
+        outdir=$SCRIPT_DIR/data/snapshot
+        mkdir -p "$outdir" || die "Cannot create $outdir"
+        # leave data/ owned by the real user, as the other distro-tools scripts do
+        if is_root && [[ -n ${SUDO_USER:-} ]]; then
+            chown "$SUDO_USER:" "$SCRIPT_DIR/data" "$outdir" 2>/dev/null || true
+        fi
+    fi
     [[ -d $outdir ]] || die "Output directory not found: $outdir"
     outdir=$(cd "$outdir" && pwd)
 

@@ -139,10 +139,12 @@ distro-tools/
     │       ├── repo.list
     │       ├── manifest
     │       └── keys/claude-desktop-archive-keyring.asc
-    └── rename/                     # rename-distro.sh
-        └── 20260809-104911/
-            ├── etc/{issue,issue.net,lsb-release}
-            └── usr/lib/os-release
+    ├── rename/                     # rename-distro.sh
+    │   └── 20260809-104911/
+    │       ├── etc/{issue,issue.net,lsb-release}
+    │       └── usr/lib/os-release
+    └── snapshot/                   # pkg-snapshot.sh
+        └── pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
 ```
 
 ## Adding a repository
@@ -208,7 +210,7 @@ Requirements: `bash`, `dpkg`/`apt` (always present), `jq` to read snapshots
 ### 1. Save
 
 ```bash
-sudo ./pkg-snapshot.sh save                      # -> ./pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
+sudo ./pkg-snapshot.sh save                      # -> data/snapshot/pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
 sudo ./pkg-snapshot.sh save --all-data -o /media/usb   # also AppImages, /opt apps, local .debs
 ```
 
@@ -217,7 +219,7 @@ saves only the current user plus the readable system parts.
 
 | Option | |
 |---|---|
-| `-o DIR` / `-n NAME` | output directory / archive name |
+| `-o DIR` / `-n NAME` | output directory (default `data/snapshot/` next to the script) / archive name |
 | `--7z` | `.7z` instead of `.tgz` |
 | `-u daniele,anna` / `--no-users` | only some users / system items only |
 | `--appimages auto\|all\|none` | AppImage files to store (default `auto`: those that cannot be downloaded again) |
