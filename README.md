@@ -10,6 +10,7 @@ them depends on the others — copy just the one you need.
 | `pkg-snapshot.sh` | saves, restores and compares everything installed (APT, repositories and keys, Flatpak, Snap, AppImages, tarballs) and turns it into an MX respin |
 | `rename-distro.sh` | changes the name a Linux install reports about itself |
 | `clean-cache.sh` | clears caches and regenerable data, for one user or all of them |
+| `app-install.sh` | installs Firefox, Thunderbird, Zen, Chrome, TeamViewer, Avidemux, pCloud, Invoicex… from the official repository, else AppImage, else tarball |
 | `install-scripts.sh` | symlinks the others into `/usr/local/bin` so they run from anywhere |
 
 ---
@@ -582,6 +583,115 @@ default (`filters`) applies without asking.
   deletes and only reports the sizes.
 - Only deletions happen — no file is created in anyone's home, so ownership
   is never disturbed.
+
+---
+
+# app-install.sh
+
+Installs applications **preferably from their official APT repository**, then from the
+official `.deb`, then as **AppImage**, and only as a last resort from a tarball.
+No Flatpak, no Snap.
+
+```bash
+sudo ./app-install.sh                        # checklist (not installed apps pre-selected)
+sudo ./app-install.sh firefox thunderbird zen
+sudo ./app-install.sh zen:tarball            # force a method
+./app-install.sh --list                      # what is installed and how
+sudo ./app-install.sh --dry-run --all        # see what it would do
+```
+
+| App | Methods, in order | Notes |
+|---|---|---|
+| Firefox | Mozilla APT repo → tarball | release version, not ESR; pin 1000 on `packages.mozilla.org`; language pack (`firefox-l10n-it`); offers to remove `firefox-esr` |
+| Thunderbird | Mozilla APT repo (`thunderbird-deb`) → tarball | same repository and pin as Firefox |
+| Zen Browser | AppImage (GitHub latest) → tarball | `libfuse2t64`, `zsync` for updates |
+| Google Chrome | official `.deb` | the package adds Google's repository itself (amd64 only) |
+| TeamViewer | official `.deb` | the package adds TeamViewer's repository itself |
+| Avidemux | configured repos (e.g. MX) → AppImage (SourceForge) | |
+| pCloud | AppImage downloaded by hand | no stable direct link: put it in `~/Downloads` (or `--file pcloud=PATH`) |
+| Invoicex | package downloaded by hand → configured repos | `.zip`/`.tar.gz` → `/opt/invoicex` (writable by you), `.deb`, or installer `.sh`; installs `default-jre` |
+| Claude Desktop | Anthropic APT repo | key fingerprint checked |
+| VS Code | Microsoft APT repo | |
+| VSCodium | VSCodium APT repo | |
+
+- AppImages go to `/opt/AppImages/<Name>.AppImage`, with a link in `/usr/local/bin`,
+  a menu entry and the icon taken from the AppImage; tarballs go to `/opt/<app>`.
+  `--user` uses `~/Applications`, `~/.local/opt`, `~/.local/bin` instead.
+- Repositories are written in deb822 format (`/etc/apt/sources.list.d/*.sources`) with the
+  keys in `/etc/apt/keyrings`; an existing repository for the same URL is reused.
+
+## Command line (no checklist, unattended)
+
+The checklist appears only when nothing is selected on the command line.
+
+| Option | |
+|---|---|
+| `APP…`, `--apps a,b` | these applications (`APP:METHOD` or `--method APP=METHOD` forces a method) |
+| `-a`, `--all` / `-m`, `--missing` | every application / only those not installed yet |
+| `-x`, `--exclude a,b` | leave some out |
+| `--prefer tarball` | try these methods first for every application that has them |
+| `--remove-esr` / `--keep-esr` | what to do with `firefox-esr` after installing Firefox |
+| `--file ID=PATH` | the pCloud AppImage / Invoicex package downloaded by hand |
+| `--user` | AppImages/tarballs in `~/Applications`, `~/.local/opt`, `~/.local/bin` |
+| `--lang it` | language pack / tarball language for the Mozilla apps |
+| `--force` | replace AppImages/tarballs already there |
+| `-y`, `--yes` | default answer to every question |
+| `-N`, `--non-interactive` | never ask: implies `-y` and `--no-tui`, apt with `DEBIAN_FRONTEND=noninteractive` keeping modified config files; a selection is required |
+| `--log FILE` | also write the output to a file |
+| `-n`, `--dry-run` / `-l`, `--list` | show what would be done / what is installed |
+
+```bash
+sudo ./app-install.sh --missing -N --log /var/log/app-install.log    # unattended
+sudo ./app-install.sh -N firefox thunderbird --remove-esr
+sudo ./app-install.sh --all -x teamviewer,vscode -y
+sudo ./app-install.sh -N --prefer tarball firefox zen
+```
+
+Exit status: `0` everything installed, `1` something failed, `3` something needs a manual
+step (pCloud or Invoicex not downloaded yet) — handy in scripts.
+
+## Private resources
+
+The installers that cannot be downloaded automatically (`pcloud`, `invoicex`) are also
+taken from `apps/<id>/` of the private repository `distro-tools-private`, before
+`~/Downloads`; `--file ID=PATH` still wins.
+
+Where the private resources are looked for, in this order:
+
+1. `--private DIR`: a clone or a copy of `distro-tools-private` (a USB stick, a share…);
+2. `distro-tools-private/` next to this repository (cloned by hand), or inside it;
+3. a **read-only token**, to download it: `--token-file FILE`, the variable
+   `DT_PRIVATE_TOKEN` (with sudo: `sudo DT_PRIVATE_TOKEN=… ./script`), or
+   `config/sync-config.json` next to the scripts (also `sync-config.json` beside them).
+   Only the folder needed is downloaded, into `~/.cache/distro-tools-private`, and
+   updated at every run; Git LFS files need `git-lfs`.
+
+`--no-private` ignores them; with none of these the script works as before.
+The configuration has the same format as the one of Gestione Competizioni —
+copy [`config/demo-sync.json`](config/demo-sync.json) to `config/sync-config.json`:
+
+```json
+{
+  "provider": "github",
+  "repo": "UncleDan/distro-tools-private",
+  "branch": "main",
+  "path": "",
+  "token": "github_pat_…"
+}
+```
+
+`path` is the sub-folder holding `wallpapers/` and `apps/` (default: the root of the
+repository); `user` and other fields are ignored, since the scripts only read.
+`sync-config.json` is in `.gitignore`: never commit it, and keep it private
+(`chmod 600`, the script warns otherwise). The token is a *fine-grained* one limited to
+`distro-tools-private` with **Contents: read-only**; it is handed to git through the
+environment only, never on the command line nor in the clone's `.git/config`.
+
+## Notes
+
+- The checklist uses `whiptail` (plain y/n questions when it is missing or with
+  `--no-tui`).
+- After `install-scripts.sh` it can be called simply as `app-install`.
 
 ---
 

@@ -1,0 +1,963 @@
+#!/usr/bin/env bash
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-55-33
+#
+# Install a set of applications on Debian / MX Linux from the best available
+# source: the official APT repository first, then the official .deb, then the
+# AppImage, and only as a last resort the tarball. No Flatpak, no Snap.
+#
+#   sudo app-install                    checklist of the applications
+#   sudo app-install firefox zen        only these
+#   sudo app-install zen:tarball        force a method for one application
+#   sudo app-install --missing -N       everything not installed, no questions
+#   app-install --list                  what is installed and how
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -o pipefail
+shopt -s nullglob
+
+VERSION="26.11"
+PROG="app-install"
+ME=${0##*/}
+
+#------------------------------------------------------------------------------
+# Output
+#------------------------------------------------------------------------------
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    C_R=$'\e[31m' C_G=$'\e[32m' C_Y=$'\e[33m' C_B=$'\e[34m' C_C=$'\e[36m' C_BOLD=$'\e[1m' C_DIM=$'\e[2m' C_0=$'\e[0m'
+else
+    C_R='' C_G='' C_Y='' C_B='' C_C='' C_BOLD='' C_DIM='' C_0=''
+fi
+REPORT=()
+# messages go to stderr, so functions can return values on stdout
+section() { printf '\n%s==> %s%s\n' "$C_BOLD$C_B" "$*" "$C_0" >&2; }
+info()    { printf '  %s::%s %s\n' "$C_C" "$C_0" "$*" >&2; }
+ok()      { printf '  %s✓%s %s\n' "$C_G" "$C_0" "$*" >&2; }
+skip()    { printf '  %s- %s%s\n' "$C_DIM" "$*" "$C_0" >&2; }
+warn()    { printf '  %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()     { printf '%s✗ %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
+todo()    { REPORT+=("$*"); warn "$*"; }
+have()    { command -v "$1" >/dev/null 2>&1; }
+
+DRY_RUN="" ASSUME_YES="" FORCE="" USER_MODE="" NO_TUI="" NONINTERACTIVE="" ESR_ACTION=""
+run() {
+    if [[ -n $DRY_RUN ]]; then
+        { printf '  %s[dry-run]%s' "$C_Y" "$C_0"; printf ' %q' "$@"; printf '\n'; } >&2; return 0
+    fi
+    "$@"
+}
+
+ARCH=$(dpkg --print-architecture 2>/dev/null)
+case $ARCH in
+    amd64) GNU_ARCH=x86_64 ;;
+    arm64) GNU_ARCH=aarch64 ;;
+    *)     GNU_ARCH=$(uname -m) ;;
+esac
+
+# The real user (for AppImages/tarballs installed with --user and for downloads)
+REAL_USER=${SUDO_USER:-$(id -un)}
+REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
+
+#------------------------------------------------------------------------------
+# Private resources (distro-tools-private) - same block in app-install.sh and
+# wallpapers.sh. Looked up in this order:
+#   1. --private DIR      a clone or a copy of the repository (USB stick...)
+#   2. distro-tools-private/ next to this repository, or inside it
+#   3. a read-only token: --token-file FILE, $DT_PRIVATE_TOKEN, or
+#      config/sync-config.json (or sync-config.json) next to the script, in the
+#      format of config/demo-sync.json. Only the folder needed is downloaded,
+#      into ~/.cache/distro-tools-private, and kept up to date.
+# --no-private skips all of it. Without any of them nothing changes.
+#------------------------------------------------------------------------------
+PRIV_DIR="" PRIV_OFF="" PRIV_TOKEN_FILE="" PRIV_ROOT=""
+PRIV_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+PRIV_SCRIPT_DIR="$(cd "$(dirname "$PRIV_SELF")" && pwd)"
+PRIV_REPO_DEFAULT="UncleDan/distro-tools-private"
+
+priv_as_user() { if [[ $EUID -eq 0 && $REAL_USER != root ]]; then runuser -u "$REAL_USER" -- "$@"; else "$@"; fi; }
+
+json_get() {  # file key -> value of a top-level string field
+    local f=$1 k=$2
+    if have jq; then
+        jq -r --arg k "$k" 'if (.[$k] | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null
+    elif have python3; then
+        python3 -c 'import json, sys
+v = json.load(open(sys.argv[1])).get(sys.argv[2])
+print(v if isinstance(v, str) else "")' "$f" "$k" 2>/dev/null
+    else
+        sed -n "s/^[[:space:]]*\"$k\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$f" | head -n1
+    fi
+}
+
+priv_config() {  # -> path of the sync configuration, if there is one
+    local f
+    for f in "$PRIV_SCRIPT_DIR/config/sync-config.json" "$PRIV_SCRIPT_DIR/sync-config.json"; do
+        [[ -f $f ]] && { printf '%s' "$f"; return 0; }
+    done
+    return 1
+}
+
+priv_is_pointer() { head -c 64 "$1" 2>/dev/null | grep -q '^version https://git-lfs'; }
+
+# private_fetch TOKEN REPO BRANCH SUBPATH CACHE: shallow, sparse clone of SUBPATH only
+private_fetch() {
+    local token=$1 repo=$2 branch=$3 sub=$4 cache=$5 url auth
+    url="https://github.com/$repo.git"
+    have git || { warn "private resources: git is needed to download them"; return 1; }
+    if [[ -n $DRY_RUN ]]; then
+        info "[dry-run] private resources: would download $sub/ from $repo into $cache"
+        [[ -d $cache/$sub ]]; return
+    fi
+    # the token is given to git through its environment only: it is never on a
+    # command line (visible in ps) nor written in $cache/.git/config
+    auth=$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')
+    local -a genv=(GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_COUNT=1
+                   GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+                   "GIT_CONFIG_VALUE_0=Authorization: Basic $auth")
+    if [[ -d $cache/.git && $(priv_as_user git -C "$cache" remote get-url origin 2>/dev/null) != "$url" ]]; then
+        rm -rf -- "$cache"            # another repository in the configuration
+    fi
+    info "private resources: $sub/ from $repo ($branch)"
+    if [[ ! -d $cache/.git ]]; then
+        priv_as_user mkdir -p "${cache%/*}" || return 1
+        if ! priv_as_user env "${genv[@]}" git clone -q --depth 1 --filter=blob:none --sparse \
+                --branch "$branch" "$url" "$cache"; then
+            warn "private resources: cannot download $repo (token, repository, branch or network?)"
+            rm -rf -- "$cache"; return 1
+        fi
+    elif ! { priv_as_user env "${genv[@]}" git -C "$cache" fetch -q --depth 1 origin "$branch" &&
+             priv_as_user env "${genv[@]}" git -C "$cache" reset -q --hard FETCH_HEAD; }; then
+        warn "private resources: cannot update $cache, using the copy already there"
+    fi
+    priv_as_user env "${genv[@]}" git -C "$cache" sparse-checkout add "$sub" || return 1
+    if have git-lfs || git lfs version >/dev/null 2>&1; then
+        priv_as_user git -C "$cache" lfs install --local >/dev/null 2>&1
+        priv_as_user env "${genv[@]}" git -C "$cache" lfs pull --include="$sub/**" ||
+            warn "private resources: cannot download the Git LFS files of $sub/"
+    fi
+    return 0
+}
+
+# private_find SUBDIR (wallpapers, apps/pcloud...): sets PRIV_ROOT to a folder holding it
+private_find() {
+    local sub=$1 d cfg token="" repo="" branch="" path="" prov cache
+    PRIV_ROOT=""
+    [[ -n $PRIV_OFF ]] && return 1
+    if [[ -n $PRIV_DIR ]]; then
+        [[ -d $PRIV_DIR/$sub ]] || { warn "--private: $PRIV_DIR/$sub not found"; return 1; }
+        PRIV_ROOT=$PRIV_DIR; return 0
+    fi
+    for d in "$PRIV_SCRIPT_DIR/../distro-tools-private" "$PRIV_SCRIPT_DIR/distro-tools-private"; do
+        [[ -d $d/$sub ]] && { PRIV_ROOT=$(readlink -f "$d"); return 0; }
+    done
+    cfg=$(priv_config) || cfg=""
+    if [[ -n $PRIV_TOKEN_FILE ]]; then
+        [[ -r $PRIV_TOKEN_FILE ]] || { warn "--token-file: cannot read $PRIV_TOKEN_FILE"; return 1; }
+        token=$(tr -d ' \t\r\n' < "$PRIV_TOKEN_FILE")
+    elif [[ -n ${DT_PRIVATE_TOKEN:-} ]]; then
+        token=$DT_PRIVATE_TOKEN
+    elif [[ -n $cfg ]]; then
+        token=$(json_get "$cfg" token)
+    fi
+    if [[ -n $cfg ]]; then
+        prov=$(json_get "$cfg" provider)
+        [[ -z $prov || $prov == github ]] || { warn "$cfg: provider '$prov' not supported (only github)"; return 1; }
+        repo=$(json_get "$cfg" repo) branch=$(json_get "$cfg" branch) path=$(json_get "$cfg" path)
+        [[ $(stat -c %a "$cfg" 2>/dev/null) == *[1-7] ]] &&
+            warn "$cfg contains a token and other users can read it: chmod 600 \"$cfg\""
+    fi
+    [[ -n $token && $token != IL_TUO_* && $token != YOUR_* ]] || return 1
+    repo=${repo:-$PRIV_REPO_DEFAULT} branch=${branch:-main}
+    path=${path#/}; path=${path%/}
+    cache="$REAL_HOME/.cache/distro-tools-private"
+    private_fetch "$token" "$repo" "$branch" "${path:+$path/}$sub" "$cache" || return 1
+    PRIV_ROOT="$cache${path:+/$path}"
+    [[ -d $PRIV_ROOT/$sub ]] || { [[ -n $DRY_RUN ]] || warn "$repo: no $sub/ folder"; PRIV_ROOT=""; return 1; }
+}
+
+# private_opt "$@": parse one private-resources option, returns how many words it used (0 = not ours)
+private_opt() {
+    case $1 in
+        --private)    [[ -n ${2:-} ]] || die "--private needs a folder"
+                      [[ -d $2 ]] || die "--private: $2 is not a folder"
+                      PRIV_DIR=$(readlink -f "$2"); return 2 ;;
+        --token-file) [[ -n ${2:-} ]] || die "--token-file needs a file"
+                      PRIV_TOKEN_FILE=$(readlink -f "$2"); return 2 ;;
+        --no-private) PRIV_OFF=1; return 1 ;;
+    esac
+    return 0
+}
+PRIVATE_HELP="Private resources (distro-tools-private, see README):
+      --private DIR     Use this copy of the private repository
+      --token-file FILE Read-only GitHub token to download it
+      --no-private      Do not use the private resources
+  Otherwise: distro-tools-private/ next to this repository, then a token in
+  \$DT_PRIVATE_TOKEN or config/sync-config.json (copy of config/demo-sync.json)."
+
+#------------------------------------------------------------------------------
+# Application catalog
+#   id | name | methods in order of preference | APT package(s) | web page | needed packages
+# methods: repo (official APT repository), deb (official .deb that adds its own
+# repository), apt (already configured repositories), appimage, tarball,
+# local (a file you downloaded by hand, searched in ~/Downloads, ~/Scaricati, .)
+#------------------------------------------------------------------------------
+APPS=(
+    'firefox|Firefox|repo tarball|firefox|https://www.mozilla.org/firefox/|'
+    'thunderbird|Thunderbird|repo tarball|thunderbird|https://www.thunderbird.net/|'
+    'zen|Zen Browser|appimage tarball||https://zen-browser.app/download/|libfuse2t64 zsync'
+    'chrome|Google Chrome|deb|google-chrome-stable|https://www.google.com/chrome/|'
+    'teamviewer|TeamViewer|deb|teamviewer|https://www.teamviewer.com/download/linux/|'
+    'avidemux|Avidemux|apt appimage|avidemux avidemux-qt|https://avidemux.sourceforge.net/download.html|libfuse2t64'
+    'pcloud|pCloud Drive|local|pcloud|https://www.pcloud.com/download-free-online-cloud-file-storage.html|libfuse2t64 fuse3'
+    'invoicex|Invoicex|local apt|invoicex|https://www.invoicex.it/|default-jre'
+    'claude|Claude Desktop|repo|claude-desktop|https://code.claude.com/docs/en/desktop-linux|'
+    'vscode|Visual Studio Code|repo|code|https://code.visualstudio.com/|'
+    'vscodium|VSCodium|repo|codium|https://vscodium.com/|'
+)
+
+app_field() {  # id field-number
+    local e
+    for e in "${APPS[@]}"; do
+        [[ ${e%%|*} == "$1" ]] && { cut -d'|' -f"$2" <<<"$e"; return 0; }
+    done
+    return 1
+}
+app_ids() { local e; for e in "${APPS[@]}"; do echo "${e%%|*}"; done; }
+
+#------------------------------------------------------------------------------
+# Helpers
+#------------------------------------------------------------------------------
+pkg_installed() { dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null | grep -q '^ii'; }
+has_candidate() { LC_ALL=C apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]'; }
+
+download() {  # url outfile
+    if have curl; then
+        if [[ -t 2 ]]; then curl -fL --retry 3 --progress-bar -o "$2" "$1"
+        else curl -fsSL --retry 3 -o "$2" "$1"; fi
+    elif have wget; then wget -q -O "$2" "$1"
+    else warn "curl or wget is needed"; return 1; fi
+}
+
+as_real_user() {
+    if [[ $EUID -eq 0 && $REAL_USER != root ]]; then runuser -u "$REAL_USER" -- "$@"; else "$@"; fi
+}
+
+APT_UPDATED=""
+apt_update() {
+    [[ -n $APT_UPDATED ]] && return 0
+    info "apt-get update"
+    apt_get update -qq || warn "apt-get update reported errors"
+    APT_UPDATED=1
+}
+
+# apt-get with the options for unattended runs (no debconf questions, keep
+# modified configuration files)
+apt_get() {
+    local -a o=()
+    if [[ -n $NONINTERACTIVE ]]; then
+        export DEBIAN_FRONTEND=noninteractive
+        o=(-q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    fi
+    run apt-get "${o[@]}" "$@"
+}
+
+apt_install() {  # pkgs...
+    local -a p=()
+    local x
+    for x in "$@"; do pkg_installed "$x" || p+=("$x"); done
+    (( ${#p[@]} )) || return 0
+    apt_get install -y "${p[@]}"
+}
+
+# Packages an AppImage/tarball needs (libfuse2t64 falls back to libfuse2 on older systems)
+install_needs() {
+    local n list=()
+    for n in "$@"; do
+        if pkg_installed "$n"; then continue; fi
+        if has_candidate "$n"; then list+=("$n")
+        elif [[ $n == libfuse2t64 ]] && ! pkg_installed libfuse2 && has_candidate libfuse2; then list+=(libfuse2)
+        fi
+    done
+    (( ${#list[@]} )) || return 0
+    apt_update
+    info "Needed packages: ${list[*]}"
+    apt_install "${list[@]}" || todo "Could not install ${list[*]}"
+}
+
+# Does any APT source already point to URI?
+repo_present() { grep -rqsF -- "$1" /etc/apt/sources.list /etc/apt/sources.list.d/; }
+
+# add_key URL NAME [FINGERPRINT] -> prints the keyring path
+add_key() {
+    local url=$1 name=$2 fpr=${3:-} tmp ext dest
+    tmp=$(mktemp)
+    download "$url" "$tmp" || { rm -f "$tmp"; return 1; }
+    if grep -q 'BEGIN PGP PUBLIC KEY BLOCK' "$tmp"; then ext=asc; else ext=gpg; fi
+    if [[ -n $fpr ]] && have gpg; then
+        if ! gpg --show-keys --with-colons "$tmp" 2>/dev/null | grep -q "^fpr:*:*:*:*:*:*:*:*:$fpr:"; then
+            rm -f "$tmp"; warn "Key fingerprint mismatch for $name (expected $fpr)"; return 1
+        fi
+        ok "key fingerprint verified ($name)"
+    fi
+    dest=/etc/apt/keyrings/$name.$ext
+    run install -d -m 0755 /etc/apt/keyrings
+    run install -m 0644 "$tmp" "$dest"
+    rm -f "$tmp"
+    printf '%s' "$dest"
+}
+
+# add_sources NAME URIS SUITES COMPONENTS KEYRING [ARCHITECTURES]  (deb822 format)
+add_sources() {
+    local name=$1 uris=$2 suites=$3 comps=$4 key=$5 archs=${6:-} f=/etc/apt/sources.list.d/$1.sources
+    local content
+    content="Types: deb
+URIs: $uris
+Suites: $suites
+Components: $comps
+${archs:+Architectures: $archs
+}Signed-By: $key
+"
+    if [[ -f $f ]] && [[ $(cat "$f") == "$content" ]]; then skip "$f already configured"; return 0; fi
+    if [[ -n $DRY_RUN ]]; then { printf '  %s[dry-run]%s write %s:\n%s' "$C_Y" "$C_0" "$f" "$(sed 's/^/      /' <<<"$content")"; printf '\n'; } >&2
+    else printf '%s' "$content" > "$f"; fi
+    ok "repository $f"
+    APT_UPDATED=""
+}
+
+add_pin() {  # name origin priority
+    local f=/etc/apt/preferences.d/$1
+    local content="Package: *
+Pin: origin $2
+Pin-Priority: $3
+"
+    [[ -f $f ]] && [[ $(cat "$f") == "$content" ]] && return 0
+    if [[ -n $DRY_RUN ]]; then printf '  %s[dry-run]%s write %s (Pin-Priority %s for %s)\n' "$C_Y" "$C_0" "$f" "$3" "$2" >&2
+    else printf '%s' "$content" > "$f"; fi
+    ok "pin $f"
+}
+
+# Where AppImages / tarball apps go
+appimage_dir() { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/Applications"; else echo /opt/AppImages; fi; }
+opt_dir()      { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/opt"; else echo /opt; fi; }
+bin_dir()      { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/bin"; else echo /usr/local/bin; fi; }
+menu_dir()     { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/share/applications"; else echo /usr/local/share/applications; fi; }
+icon_dir()     { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/share/icons/hicolor/256x256/apps"; else echo /usr/local/share/icons/hicolor/256x256/apps; fi; }
+own() { [[ -n $USER_MODE && $EUID -eq 0 ]] && run chown -R "$REAL_USER:" "$@"; return 0; }
+
+write_desktop() {  # id name exec icon categories
+    local f
+    f=$(menu_dir)/$1.desktop
+    run install -d "$(menu_dir)"
+    local content="[Desktop Entry]
+Type=Application
+Name=$2
+Exec=$3 %U
+Icon=$4
+Terminal=false
+Categories=$5
+StartupWMClass=$1
+"
+    if [[ -n $DRY_RUN ]]; then printf '  %s[dry-run]%s write %s\n' "$C_Y" "$C_0" "$f" >&2
+    else printf '%s' "$content" > "$f"; fi
+    own "$f"
+    have update-desktop-database && [[ -z $DRY_RUN ]] && update-desktop-database -q "$(menu_dir)" 2>/dev/null
+    ok "menu entry $f"
+}
+
+link_bin() {  # target name
+    run install -d "$(bin_dir)"
+    run ln -sfn "$1" "$(bin_dir)/$2"
+    own "$(bin_dir)/$2"
+}
+
+# Icon from inside an AppImage (.DirIcon), extracted as the normal user
+appimage_icon() {  # appimage id
+    local ai=$1 id=$2 tmp ic
+    [[ -n $DRY_RUN ]] && return 0
+    tmp=$(mktemp -d)
+    chmod 777 "$tmp"
+    ( cd "$tmp" && as_real_user "$ai" --appimage-extract .DirIcon >/dev/null 2>&1 )
+    ic=$tmp/squashfs-root/.DirIcon
+    if [[ -L $ic ]]; then
+        local t
+        t=$(readlink "$ic")
+        ( cd "$tmp" && as_real_user "$ai" --appimage-extract "$t" >/dev/null 2>&1 )
+        ic=$tmp/squashfs-root/$t
+    fi
+    if [[ -f $ic ]]; then
+        install -d "$(icon_dir)"
+        install -m 0644 "$ic" "$(icon_dir)/$id.png"
+        own "$(icon_dir)/$id.png"
+        rm -rf "$tmp"
+        echo "$id"
+        return 0
+    fi
+    rm -rf "$tmp"
+    echo "application-x-executable"
+}
+
+# install_appimage ID NAME SOURCE(url or local file) CATEGORIES
+install_appimage() {
+    local id=$1 name=$2 src=$3 cats=$4 dir dest icon
+    dir=$(appimage_dir)
+    dest=$dir/$name.AppImage
+    dest=${dest// /-}
+    if [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force to replace it)"; return 0; fi
+    run install -d "$dir"
+    if [[ -f $src ]]; then
+        run install -m 0755 "$src" "$dest" || return 1
+    else
+        info "download $src"
+        if [[ -n $DRY_RUN ]]; then run download "$src" "$dest"
+        else
+            local tmp
+            tmp=$(mktemp)
+            download "$src" "$tmp" || { rm -f "$tmp"; return 1; }
+            # sanity check: ELF + AppImage magic
+            [[ $(head -c 4 "$tmp" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]] || { rm -f "$tmp"; warn "Not an AppImage: $src"; return 1; }
+            install -m 0755 "$tmp" "$dest"; rm -f "$tmp"
+        fi
+    fi
+    own "$dest"
+    icon=$(appimage_icon "$dest" "$id")
+    link_bin "$dest" "$id"
+    write_desktop "$id" "$name" "$dest" "${icon:-$id}" "$cats"
+    ok "$name -> $dest"
+}
+
+# install_tarball ID NAME URL CATEGORIES ICON-RELATIVE-PATH BINARY
+install_tarball() {
+    local id=$1 name=$2 url=$3 cats=$4 icon_rel=$5 bin=$6 dest tmp top
+    dest=$(opt_dir)/$id
+    if [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force)"; return 0; fi
+    info "download $url"
+    if [[ -n $DRY_RUN ]]; then run tar -xf "<download>" -C "$(opt_dir)"
+    else
+        tmp=$(mktemp -d)
+        download "$url" "$tmp/pkg" || { rm -rf "$tmp"; return 1; }
+        mkdir "$tmp/x"
+        tar -xf "$tmp/pkg" -C "$tmp/x" || { rm -rf "$tmp"; return 1; }
+        top=$(find "$tmp/x" -mindepth 1 -maxdepth 1 -type d -print -quit)
+        [[ -n $top ]] || { rm -rf "$tmp"; return 1; }
+        install -d "$(opt_dir)"
+        [[ -e $dest ]] && mv "$dest" "$dest.old-$(date +%Y%m%d%H%M%S)"
+        mv "$top" "$dest"
+        rm -rf "$tmp"
+    fi
+    own "$dest"
+    link_bin "$dest/$bin" "$id"
+    write_desktop "$id" "$name" "$dest/$bin" "$dest/$icon_rel" "$cats"
+    ok "$name -> $dest"
+}
+
+# Look for a file downloaded by hand: --file ID=PATH, else apps/ID/ of the
+# private resources, else ~/Downloads, ~/Scaricati, .
+find_local() {  # id pattern(s)...
+    local id=$1; shift
+    [[ -n ${LOCAL_FILE[$id]:-} ]] && { printf '%s' "${LOCAL_FILE[$id]}"; return 0; }
+    local d p f best=""
+    if private_find "apps/$id"; then
+        for f in "$PRIV_ROOT/apps/$id"/*; do
+            [[ -f $f ]] || continue
+            case ${f##*/} in .*|*.md|*.txt|*.tsv) continue ;; esac
+            [[ -z $best || $f -nt $best ]] && best=$f
+        done
+        if [[ -n $best ]] && priv_is_pointer "$best"; then
+            warn "${best##*/} is only a Git LFS pointer: install git-lfs (sudo apt install git-lfs) and run 'git lfs pull' in $PRIV_ROOT"
+            best=""
+        fi
+        [[ -n $best ]] && { info "private resources: ${best#"$PRIV_ROOT"/}"; printf '%s' "$best"; return 0; }
+    fi
+    for d in "$REAL_HOME/Downloads" "$REAL_HOME/Scaricati" "$PWD"; do
+        [[ -d $d ]] || continue
+        for p in "$@"; do
+            for f in "$d"/$p; do
+                [[ -f $f ]] || continue
+                [[ -z $best || $f -nt $best ]] && best=$f
+            done
+        done
+    done
+    [[ -n $best ]] && printf '%s' "$best"
+}
+
+mozilla_url() {  # firefox|thunderbird
+    local os lang=${MOZ_LANG:-}
+    case $ARCH in amd64) os=linux64 ;; arm64) os=linux64-aarch64 ;; *) os=linux ;; esac
+    if [[ -z $lang ]]; then
+        lang=${LANG%%.*}
+        case $lang in ""|C|POSIX) lang=en-US ;; en_US|en_GB|pt_BR|pt_PT|es_ES|es_AR|es_MX|zh_CN|zh_TW) lang=${lang/_/-} ;; *) lang=${lang%%_*} ;; esac
+    fi
+    echo "https://download.mozilla.org/?product=$1-latest-ssl&os=$os&lang=$lang"
+}
+
+l10n_pkg() {  # firefox|thunderbird -> language pack name if it exists
+    local lang=${MOZ_LANG:-${LANG%%.*}}
+    lang=${lang%%_*}; lang=${lang,,}
+    [[ -z $lang || $lang == c || $lang == posix || $lang == en ]] && return 1
+    has_candidate "$1-l10n-$lang" && echo "$1-l10n-$lang"
+}
+
+#------------------------------------------------------------------------------
+# Per-application install methods. Each returns 0 on success.
+#------------------------------------------------------------------------------
+MOZ_FPR=35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3
+
+mozilla_repo() {  # adds the Mozilla repository with the suites needed so far
+    local key suites="mozilla"
+    [[ " $SELECTED " == *" thunderbird "* ]] && suites="mozilla thunderbird-deb"
+    if [[ -f /etc/apt/sources.list.d/mozilla.sources ]] && grep -q "thunderbird-deb" /etc/apt/sources.list.d/mozilla.sources; then
+        suites="mozilla thunderbird-deb"
+    fi
+    key=$(add_key https://packages.mozilla.org/apt/repo-signing-key.gpg packages.mozilla.org "$MOZ_FPR") || return 1
+    # an old one-line mozilla.list would duplicate the entries
+    [[ -f /etc/apt/sources.list.d/mozilla.list ]] && run mv /etc/apt/sources.list.d/mozilla.list /etc/apt/sources.list.d/mozilla.list.disabled
+    add_sources mozilla https://packages.mozilla.org/apt "$suites" main "$key"
+    add_pin mozilla packages.mozilla.org 1000
+}
+
+repo_firefox() {
+    mozilla_repo || return 1
+    apt_update
+    local l
+    l=$(l10n_pkg firefox)
+    apt_install firefox $l || return 1
+    if pkg_installed firefox-esr; then
+        local remove=""
+        case $ESR_ACTION in
+            remove) remove=1 ;;
+            keep)   ;;
+            *)      if [[ -n $ASSUME_YES ]] || confirm "Remove Firefox ESR (firefox-esr)?"; then remove=1; fi ;;
+        esac
+        if [[ -n $remove ]]; then
+            apt_get purge -y 'firefox-esr' 'firefox-esr-l10n-*' && ok "firefox-esr removed"
+        else
+            info "firefox-esr kept"
+        fi
+    fi
+}
+tarball_firefox() { install_tarball firefox Firefox "$(mozilla_url firefox)" "Network;WebBrowser;" browser/chrome/icons/default/default128.png firefox; }
+
+repo_thunderbird() {
+    mozilla_repo || return 1
+    apt_update
+    local l
+    l=$(l10n_pkg thunderbird)
+    apt_install thunderbird $l
+}
+tarball_thunderbird() { install_tarball thunderbird Thunderbird "$(mozilla_url thunderbird)" "Network;Email;" chrome/icons/default/default128.png thunderbird; }
+
+appimage_zen() {
+    install_needs libfuse2t64 zsync
+    install_appimage zen "Zen Browser" "https://github.com/zen-browser/desktop/releases/latest/download/zen-$GNU_ARCH.AppImage" "Network;WebBrowser;"
+}
+tarball_zen() { install_tarball zen "Zen Browser" "https://github.com/zen-browser/desktop/releases/latest/download/zen.linux-$GNU_ARCH.tar.xz" "Network;WebBrowser;" browser/chrome/icons/default/default128.png zen; }
+
+deb_install_url() {  # url name
+    local tmp
+    tmp=$(mktemp -d)
+    chmod 755 "$tmp"
+    info "download $1"
+    if [[ -n $DRY_RUN ]]; then apt_get install -y "$tmp/$2.deb"; rm -rf "$tmp"; return 0; fi
+    download "$1" "$tmp/$2.deb" || { rm -rf "$tmp"; return 1; }
+    apt_update
+    apt_get install -y "$tmp/$2.deb"
+    local rc=$?
+    rm -rf "$tmp"
+    return $rc
+}
+
+deb_chrome() {
+    [[ $ARCH == amd64 ]] || { warn "Google Chrome is only available for amd64"; return 1; }
+    if repo_present dl.google.com/linux/chrome; then apt_update; apt_install google-chrome-stable; return; fi
+    # the package adds /etc/apt/sources.list.d/google-chrome.list and its key
+    deb_install_url https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb google-chrome-stable
+}
+
+deb_teamviewer() {
+    if repo_present linux.teamviewer.com; then apt_update; apt_install teamviewer; return; fi
+    local a
+    case $ARCH in amd64) a=amd64 ;; arm64) a=arm64 ;; i386) a=i386 ;; armhf) a=armhf ;; *) return 1 ;; esac
+    # the package adds /etc/apt/sources.list.d/teamviewer.list and its key
+    deb_install_url "https://download.teamviewer.com/download/linux/teamviewer_$a.deb" teamviewer
+}
+
+apt_avidemux() {
+    apt_update
+    local p
+    for p in avidemux avidemux-qt; do
+        has_candidate "$p" && { apt_install "$p"; return; }
+    done
+    return 1
+}
+appimage_avidemux() {
+    [[ $ARCH == amd64 ]] || return 1
+    install_needs libfuse2t64
+    local url="" path
+    # latest version from the SourceForge RSS feed, 2.8.1 as fallback
+    path=$(curl -fsSL "https://sourceforge.net/projects/avidemux/rss?path=/avidemux" 2>/dev/null |
+           grep -oE '/avidemux/[0-9.]+/avidemux_[0-9.]+\.appImage' | sort -V | tail -n1)
+    [[ -n $path ]] && url="https://downloads.sourceforge.net/project/avidemux$path"
+    [[ -n $url ]] || url="https://downloads.sourceforge.net/project/avidemux/avidemux/2.8.1/avidemux_2.8.1.appImage"
+    install_appimage avidemux Avidemux "$url" "AudioVideo;Video;AudioVideoEditing;"
+}
+
+local_pcloud() {
+    local f
+    f=$(find_local pcloud 'pcloud*' 'pCloud*')
+    if [[ -z $f ]]; then
+        todo "pCloud: download the AppImage from $(app_field pcloud 5) into ~/Downloads (or apps/pcloud/ of distro-tools-private), then run: sudo $ME pcloud  (or --file pcloud=/path/to/file)"
+        return 2
+    fi
+    info "using $f"
+    install_needs libfuse2t64 fuse3
+    install_appimage pcloud "pCloud" "$f" "Network;FileTransfer;"
+}
+
+local_invoicex() {
+    local f
+    f=$(find_local invoicex 'invoicex*' 'Invoicex*')
+    if [[ -z $f ]]; then
+        todo "Invoicex: download the Linux package from $(app_field invoicex 5) into ~/Downloads (or apps/invoicex/ of distro-tools-private), then run: sudo $ME invoicex  (or --file invoicex=/path/to/file)"
+        return 2
+    fi
+    info "using $f"
+    install_needs default-jre
+    case ${f,,} in
+        *.deb)
+            apt_update; apt_get install -y "$(readlink -f "$f")" ;;
+        *.zip|*.tar.gz|*.tgz|*.tar.xz|*.tar.bz2)
+            local dest tmp top jar sh
+            dest=$(opt_dir)/invoicex
+            if [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force)"; return 0; fi
+            if [[ -n $DRY_RUN ]]; then run unpack "$f" "$dest"; return 0; fi
+            tmp=$(mktemp -d)
+            case ${f,,} in
+                *.zip) have unzip || apt_install unzip; unzip -q "$f" -d "$tmp" ;;
+                *)     tar -xf "$f" -C "$tmp" ;;
+            esac || { rm -rf "$tmp"; return 1; }
+            # a single top directory is the program folder
+            if [[ $(find "$tmp" -mindepth 1 -maxdepth 1 | wc -l) -eq 1 && -d $(find "$tmp" -mindepth 1 -maxdepth 1) ]]; then
+                top=$(find "$tmp" -mindepth 1 -maxdepth 1)
+            else
+                top=$tmp
+            fi
+            install -d "$(opt_dir)"
+            [[ -e $dest ]] && mv "$dest" "$dest.old-$(date +%Y%m%d%H%M%S)"
+            cp -a "$top" "$dest"; rm -rf "$tmp"
+            # Invoicex keeps settings in its folder: let the user write there
+            if [[ -z $USER_MODE ]]; then chown -R "$REAL_USER:" "$dest"; fi
+            [[ -n $USER_MODE ]] && own "$dest"
+            sh=$(find "$dest" -maxdepth 2 -iname 'invoicex*.sh' -print -quit)
+            jar=$(find "$dest" -maxdepth 2 -iname 'invoicex*.jar' -print -quit)
+            if [[ -n $sh ]]; then chmod +x "$sh"; link_bin "$sh" invoicex; write_desktop invoicex Invoicex "$sh" accessories-calculator "Office;Finance;"
+            elif [[ -n $jar ]]; then
+                local launcher=$dest/invoicex-launcher.sh
+                printf '#!/bin/sh\ncd "%s" && exec java -jar "%s" "$@"\n' "$(dirname "$jar")" "$jar" > "$launcher"
+                chmod 755 "$launcher"; link_bin "$launcher" invoicex
+                write_desktop invoicex Invoicex "$launcher" accessories-calculator "Office;Finance;"
+            else
+                todo "Invoicex: extracted in $dest but no launcher found: start it by hand and tell me the file name"
+            fi
+            ok "Invoicex -> $dest" ;;
+        *.sh|*.run|*.bin)
+            if [[ -n $NONINTERACTIVE ]]; then
+                todo "Invoicex: $f is an interactive installer, run it by hand (not started in --non-interactive mode)"
+                return 2
+            fi
+            info "Starting the Invoicex installer (follow its instructions)"
+            run chmod +x "$f"; run "$f" ;;
+        *)  todo "Invoicex: unknown file type: $f"; return 1 ;;
+    esac
+}
+apt_invoicex() { apt_update; has_candidate invoicex && apt_install invoicex; }
+
+repo_claude() {
+    local key=/usr/share/keyrings/claude-desktop-archive-keyring.asc f=/etc/apt/sources.list.d/claude-desktop.list
+    if ! [[ -f $key ]]; then
+        local tmp
+        tmp=$(mktemp)
+        download https://downloads.claude.ai/claude-desktop/key.asc "$tmp" || return 1
+        if have gpg && ! gpg --show-keys --with-colons "$tmp" 2>/dev/null | grep -q '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'; then
+            rm -f "$tmp"; warn "Claude Desktop key fingerprint mismatch"; return 1
+        fi
+        run install -m 0644 "$tmp" "$key"; rm -f "$tmp"
+    fi
+    # same file and format as the official guide (the package manages this file too)
+    local line="deb [arch=amd64,arm64 signed-by=$key] https://downloads.claude.ai/claude-desktop/apt/stable stable main"
+    if ! grep -qxF "$line" "$f" 2>/dev/null; then
+        if [[ -n $DRY_RUN ]]; then run tee "$f" <<<"$line"; else echo "$line" > "$f"; fi
+        ok "repository $f"; APT_UPDATED=""
+    fi
+    apt_update
+    apt_install claude-desktop
+}
+
+repo_vscode() {
+    local key
+    if ! repo_present packages.microsoft.com/repos/code; then
+        key=$(add_key https://packages.microsoft.com/keys/microsoft.asc microsoft) || return 1
+        add_sources vscode https://packages.microsoft.com/repos/code stable main "$key" "amd64 arm64 armhf"
+    fi
+    # stop the package from adding its own copy of the repository
+    if [[ -z $DRY_RUN ]] && have debconf-set-selections; then
+        echo "code code/add-microsoft-repo boolean false" | debconf-set-selections
+    fi
+    apt_update
+    apt_install code
+}
+
+repo_vscodium() {
+    local key
+    if ! repo_present download.vscodium.com/debs; then
+        key=$(add_key https://gitlab.com/paulcarroty/vscodium-deb-rpm-repo/raw/master/pub.gpg vscodium-archive-keyring) || return 1
+        add_sources vscodium https://download.vscodium.com/debs vscodium main "$key" "amd64 arm64"
+    fi
+    apt_update
+    apt_install codium
+}
+
+#------------------------------------------------------------------------------
+# Status
+#------------------------------------------------------------------------------
+status_of() {  # id -> human readable
+    local id=$1 p s=""
+    for p in $(app_field "$id" 4); do
+        pkg_installed "$p" && s+="apt:$p "
+    done
+    local n
+    for n in "$(appimage_dir_sys)/"* "$REAL_HOME/Applications/"*; do
+        [[ -f $n && ${n,,} == *"${id,,}"* ]] && s+="appimage:$n "
+    done
+    for n in "/opt/$id" "$REAL_HOME/.local/opt/$id" "$REAL_HOME/.tarball-installations/$id"; do
+        [[ -d $n ]] && s+="tarball:$n "
+    done
+    if have flatpak; then
+        flatpak list --app --columns=application 2>/dev/null | grep -qi -- "$id" && s+="flatpak "
+    fi
+    [[ $id == pcloud && -f $REAL_HOME/pcloud ]] && s+="appimage:$REAL_HOME/pcloud "
+    [[ $id == invoicex && -d $REAL_HOME/invoicex ]] && s+="folder:$REAL_HOME/invoicex "
+    printf '%s' "${s% }"
+}
+appimage_dir_sys() { echo /opt/AppImages; }
+
+cmd_list() {
+    printf '%-12s %-20s %-22s %s\n' "ID" "Application" "Methods" "Installed"
+    local id
+    for id in $(app_ids); do
+        local st
+        st=$(status_of "$id")
+        printf '%-12s %-20s %-22s %s\n' "$id" "$(app_field "$id" 2)" "$(app_field "$id" 3)" "${st:-${C_DIM}no${C_0}}"
+    done
+}
+
+confirm() {
+    [[ -z $NONINTERACTIVE && -t 0 ]] || return 1
+    local a
+    read -r -p "  $1 [y/N] " a
+    [[ $a == [yYsS]* ]]
+}
+
+choose_apps() {
+    local args=() id st
+    for id in $(app_ids); do
+        st=$(status_of "$id")
+        args+=("$id" "$(app_field "$id" 2)  [$(app_field "$id" 3)]${st:+  installed: ${st%% *}}" "$([[ -z $st ]] && echo on || echo off)")
+    done
+    if have whiptail && [[ -t 0 && -z $NO_TUI ]]; then
+        local rows cols out
+        rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
+        out=$(whiptail --title "$PROG $VERSION" --separate-output \
+            --checklist "Applications to install (Space = select, Enter = confirm)" \
+            $((rows - 2)) $((cols - 4)) $((rows - 9)) "${args[@]}" 3>&1 1>&2 2>&3) || exit 0
+        echo "$out"
+    else
+        local i a
+        for ((i = 0; i < ${#args[@]}; i += 3)); do
+            read -r -p "  ${args[i+1]} - install? [$( [[ ${args[i+2]} == on ]] && echo Y/n || echo y/N )] " a </dev/tty
+            a=${a:-$( [[ ${args[i+2]} == on ]] && echo y || echo n )}
+            [[ $a == [yYsS]* ]] && echo "${args[i]}"
+        done
+    fi
+}
+
+#------------------------------------------------------------------------------
+usage() {
+    cat <<EOF
+$PROG $VERSION - install applications from the best source: official APT
+repository > official .deb > AppImage > tarball (no Flatpak, no Snap)
+
+Usage: sudo $ME [options] [APP[:METHOD]...]
+
+Without APPs (and without --all / --missing) a checklist is shown. Applications:
+$(for id in $(app_ids); do printf '  %-12s %-20s methods: %s\n' "$id" "$(app_field "$id" 2)" "$(app_field "$id" 3)"; done)
+
+Methods: repo, deb, apt, appimage, tarball, local (a file downloaded by hand:
+apps/ID/ of the private resources, then ~/Downloads, ~/Scaricati and the
+current directory).
+Example: sudo $ME firefox thunderbird zen:tarball pcloud
+
+Selection (no checklist when one of these, or an APP, is given):
+  -a, --all             Every application of the list
+  -m, --missing         Every application that is not installed yet
+      --apps LIST       Comma separated list, same as naming the APPs
+  -x, --exclude LIST    Leave out these applications (with --all / --missing)
+
+How:
+      --prefer LIST     Try these methods first, for every application that has
+                        them (e.g. --prefer tarball, --prefer appimage,repo)
+      --method ID=M     Force method M for one application (same as ID:M)
+      --file ID=PATH    File downloaded by hand (pCloud AppImage, Invoicex package)
+      --user            AppImages/tarballs for the current user only
+                        (~/Applications, ~/.local/opt) instead of /opt
+      --lang CODE       Language of the Mozilla language pack / tarball (e.g. it)
+      --force           Replace AppImages/tarballs that are already there
+      --remove-esr      Remove firefox-esr after installing Firefox
+      --keep-esr        Keep firefox-esr
+
+Interaction:
+  -y, --yes             Accept the default answer to every question
+                        (firefox-esr is removed unless --keep-esr)
+  -N, --non-interactive Never ask anything: implies --yes and --no-tui, apt runs
+                        with DEBIAN_FRONTEND=noninteractive and keeps modified
+                        configuration files; an APP selection is required
+      --no-tui          Plain questions instead of the whiptail checklist
+      --log FILE        Also write all the output to FILE
+  -n, --dry-run         Show what would be done
+  -l, --list            Show what is installed and how, then exit
+  -h, --help            This help
+
+$PRIVATE_HELP
+  With sudo the variable must be given after it: sudo DT_PRIVATE_TOKEN=... $ME
+
+Exit status: 0 everything installed, 1 something failed,
+             3 something needs a manual step (e.g. pCloud/Invoicex not downloaded)
+
+Examples:
+  sudo $ME --missing -N                          everything missing, unattended
+  sudo $ME -N firefox thunderbird --remove-esr   Mozilla apps, drop the ESR
+  sudo $ME --all -x teamviewer,vscode -y         all but two, default answers
+  sudo $ME -N --prefer tarball firefox zen       tarballs instead of repo/AppImage
+  sudo $ME -N pcloud --file pcloud=~/pcloud.AppImage
+EOF
+}
+
+declare -A LOCAL_FILE=() FORCED_METHOD=()
+SELECTED=""
+MOZ_LANG=""
+
+main() {
+    local list_only="" all="" missing="" exclude="" prefer="" logfile="" args=() used
+    while (( $# )); do
+        private_opt "$@"; used=$?
+        if (( used )); then shift "$used"; continue; fi
+        case $1 in
+            -a|--all)    all=1 ;;
+            -m|--missing) missing=1 ;;
+            --apps)      IFS=, read -ra _a <<<"$2"; args+=("${_a[@]}"); shift ;;
+            -x|--exclude) exclude+=",$2"; shift ;;
+            --prefer)    prefer=${2//,/ }; shift ;;
+            --method)    [[ $2 == *=* ]] || die "--method expects ID=METHOD"; args+=("${2%%=*}:${2#*=}"); shift ;;
+            --remove-esr) ESR_ACTION=remove ;;
+            --keep-esr)  ESR_ACTION=keep ;;
+            -N|--non-interactive|--unattended) NONINTERACTIVE=1 ASSUME_YES=1 NO_TUI=1 ;;
+            --log)       logfile=$2; shift ;;
+            -l|--list)   list_only=1 ;;
+            --file)      [[ $2 == *=* ]] || die "--file expects ID=PATH"; LOCAL_FILE[${2%%=*}]=$(readlink -f "${2#*=}"); shift ;;
+            --user)      USER_MODE=1 ;;
+            --lang)      MOZ_LANG=$2; shift ;;
+            --force)     FORCE=1 ;;
+            -y|--yes)    ASSUME_YES=1 ;;
+            -n|--dry-run) DRY_RUN=1 ;;
+            --no-tui)    NO_TUI=1 ;;
+            -h|--help)   usage; exit 0 ;;
+            -V|--version) echo "$PROG $VERSION"; exit 0 ;;
+            -*) die "Unknown option: $1 (see --help)" ;;
+            *)  args+=("$1") ;;
+        esac
+        shift
+    done
+    have dpkg || die "This is not a Debian based system"
+    if [[ -n $logfile ]]; then
+        exec > >(tee -a "$logfile") 2>&1
+        info "$PROG $VERSION - $(date '+%Y-%m-%d %H:%M:%S') - log: $logfile"
+    fi
+    if [[ -n $list_only ]]; then cmd_list; exit 0; fi
+    local pm
+    for pm in $prefer; do
+        [[ $pm =~ ^(repo|deb|apt|appimage|tarball|local)$ ]] || die "--prefer: unknown method $pm"
+    done
+    [[ $EUID -eq 0 || -n $DRY_RUN ]] || die "Run as root: sudo $ME ${args[*]}"
+
+    local a id m
+    if [[ -n $all || -n $missing ]]; then
+        for id in $(app_ids); do
+            [[ ",$exclude," == *",$id,"* ]] && continue
+            if [[ -n $missing && -z $all && -n $(status_of "$id") ]]; then
+                skip "$(app_field "$id" 2): already installed ($(status_of "$id"))"; continue
+            fi
+            SELECTED+="$id "
+        done
+    fi
+    if (( ${#args[@]} )); then
+        for a in "${args[@]}"; do
+            id=${a%%:*}
+            app_field "$id" 1 >/dev/null || die "Unknown application: $id (see --help)"
+            if [[ $a == *:* ]]; then
+                m=${a#*:}
+                [[ $m =~ ^(repo|deb|apt|appimage|tarball|local)$ ]] || die "Unknown method: $m"
+                FORCED_METHOD[$id]=$m
+            fi
+            [[ " $SELECTED " == *" $id "* ]] || SELECTED+="$id "
+        done
+    elif [[ -z $all && -z $missing ]]; then
+        [[ -n $NONINTERACTIVE ]] && die "--non-interactive needs a selection: APP names, --apps, --all or --missing"
+        SELECTED=$(choose_apps | tr '\n' ' ')
+        local e
+        for e in ${exclude//,/ }; do SELECTED=${SELECTED//$e /}; done
+    fi
+    [[ -n ${SELECTED// /} ]] || { info "Nothing selected"; exit 0; }
+
+    have curl || have wget || { apt_update; apt_install curl; }
+
+    section "$PROG $VERSION${DRY_RUN:+  [DRY RUN]}"
+    info "Applications: $SELECTED"
+    local name methods method rc done_list=() fail_list=() manual=0
+    for id in $SELECTED; do
+        name=$(app_field "$id" 2)
+        methods=${FORCED_METHOD[$id]:-$(app_field "$id" 3)}
+        if [[ -z ${FORCED_METHOD[$id]:-} && -n $prefer ]]; then
+            # move the preferred methods (that this application has) to the front
+            local first="" rest="" mm
+            for mm in $prefer; do [[ " $methods " == *" $mm "* ]] && first+="$mm "; done
+            for mm in $methods; do [[ " $first " == *" $mm "* ]] || rest+="$mm "; done
+            methods="$first$rest"
+        fi
+        section "$name"
+        rc=1
+        for method in $methods; do
+            if ! declare -F "${method}_$id" >/dev/null; then
+                warn "$name: method '$method' not available"; continue
+            fi
+            info "method: $method"
+            "${method}_$id"
+            rc=$?
+            (( rc == 0 )) && { done_list+=("$name ($method)"); break; }
+            (( rc == 2 )) && { manual=1; break; }   # needs a manual step, already reported
+            warn "$name: $method failed, trying the next method"
+        done
+        (( rc == 1 )) && { fail_list+=("$name"); todo "$name could not be installed (see $(app_field "$id" 5))"; }
+    done
+
+    section "Summary"
+    local x
+    for x in "${done_list[@]}"; do ok "$x"; done
+    if (( ${#REPORT[@]} )); then
+        warn "To do by hand:"
+        printf '    - %s\n' "${REPORT[@]}"
+    fi
+    (( ${#fail_list[@]} )) && return 1
+    (( manual )) && return 3
+    return 0
+}
+
+main "$@"
