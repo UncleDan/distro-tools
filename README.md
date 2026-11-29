@@ -9,6 +9,7 @@ them depends on the others — copy just the one you need.
 | `repo-sync.sh` | copies APT repositories and their signing keys between machines |
 | `pkg-snapshot.sh` | saves, restores and compares everything installed (APT, repositories and keys, Flatpak, Snap, AppImages, tarballs) and turns it into an MX respin |
 | `rename-distro.sh` | changes the name a Linux install reports about itself |
+| `wallpapers.sh` | installs the wallpapers of `wallpapers/` so the desktop settings (KDE, GNOME, Xfce, LXQt, Fluxbox…) can pick them, and can set one |
 | `clean-cache.sh` | clears caches and regenerable data, for one user or all of them |
 | `app-install.sh` | installs Firefox, Thunderbird, Zen, Chrome, TeamViewer, Avidemux, pCloud, Invoicex… from the official repository, else AppImage, else tarball |
 | `install-scripts.sh` | symlinks the others into `/usr/local/bin` so they run from anywhere |
@@ -454,6 +455,113 @@ file goes back where, and asks before overwriting.
   everywhere.
 - This only changes what the system *says*. Package sources, branding
   artwork and installed distro packages are untouched.
+
+---
+
+# wallpapers.sh
+
+Installs the wallpapers kept in the `wallpapers/` folder of this repository so that the
+**desktop's own settings can select them**, and optionally sets one as the wallpaper.
+The desktop is detected (running session, `XDG_CURRENT_DESKTOP`, installed packages);
+`--de` overrides it.
+
+## Usage
+
+```
+sudo ./wallpapers.sh install                 # for every user, in /usr/share
+./wallpapers.sh install --user               # only for you, in ~/.local/share
+sudo ./wallpapers.sh install --set random    # install and set one
+./wallpapers.sh set "Green Code"             # by title, number, file name or path
+./wallpapers.sh list                         # number, title, photographer
+./wallpapers.sh status                       # desktop detected, what is installed
+sudo ./wallpapers.sh remove
+./wallpapers.sh                              # asks what to do
+```
+
+## Where the files go
+
+The images are always copied, together with `ATTRIBUTION.md` and `index.tsv`, to the
+sub-folder **`backgrounds/custom/<collection>/`** (under `/usr/share` or `~/.local/share`;
+`--folder NAME` uses another name); then, depending on the desktop:
+
+| Desktop | Registered as | Set with |
+|---|---|---|
+| KDE Plasma | one package per image in `wallpapers/custom-<collection>-<name>/` (`metadata.json` with title, photographer, license) | `plasma-apply-wallpaperimage` |
+| GNOME, Budgie | `gnome-background-properties/custom-<collection>.xml` | `gsettings` |
+| Cinnamon | `cinnamon-background-properties/…xml` (+ the GNOME one) | `gsettings` |
+| MATE | `mate-background-properties/…xml` | `gsettings` |
+| LXQt | link `lxqt/wallpapers/custom/<collection>` | `pcmanfm-qt` |
+| Xfce | — pick the folder in Desktop settings → Folder → Other… | `xfconf-query` (every monitor and workspace) |
+| LXDE | — pick the folder in Desktop Preferences | `pcmanfm` |
+| Fluxbox | — | `fbsetbg` |
+| Openbox, IceWM, JWM | — | `feh` (or `nitrogen`) |
+| niri | — | prints the `spawn-at-startup "swaybg" …` line to add |
+
+`--de all` registers the collection for KDE, GNOME, Cinnamon, MATE and LXQt at once —
+useful on a machine with more than one desktop. When run with `sudo`, `set` changes the
+wallpaper of the user who called sudo, inside their graphical session.
+
+## Adding wallpapers
+
+Every sub-folder of `wallpapers/` is a collection (`-c NAME` installs only one).
+Titles and photographers come from `<collection>/index.tsv`:
+
+```
+file<TAB>title<TAB>author<TAB>source URL<TAB>license
+```
+
+Without it, the title is made from the file name. Credits for the images shipped here are in
+[`wallpapers/ATTRIBUTION.md`](wallpapers/ATTRIBUTION.md) (Unsplash License). All of them are
+1920×1080 (Full HD); a collection can also have its own `ATTRIBUTION.md`, copied with it.
+
+## Private wallpapers
+
+The collections of `wallpapers/` in the private repository `distro-tools-private`
+are added to these ones (same layout; same name: the private one wins), for
+`install`, `set` and `list`.
+
+Where the private resources are looked for, in this order:
+
+1. `--private DIR`: a clone or a copy of `distro-tools-private` (a USB stick, a share…);
+2. `distro-tools-private/` next to this repository (cloned by hand), or inside it;
+3. a **read-only token**, to download it: `--token-file FILE`, the variable
+   `DT_PRIVATE_TOKEN` (with sudo: `sudo DT_PRIVATE_TOKEN=… ./script`), or
+   `config/sync-config.json` next to the scripts (also `sync-config.json` beside them).
+   Only the folder needed is downloaded, into `~/.cache/distro-tools-private`, and
+   updated at every run; Git LFS files need `git-lfs`.
+
+`--no-private` ignores them; with none of these the script works as before.
+The configuration has the same format as the one of Gestione Competizioni —
+copy [`config/demo-sync.json`](config/demo-sync.json) to `config/sync-config.json`:
+
+```json
+{
+  "provider": "github",
+  "repo": "UncleDan/distro-tools-private",
+  "branch": "main",
+  "path": "",
+  "token": "github_pat_…"
+}
+```
+
+`path` is the sub-folder holding `wallpapers/` and `apps/` (default: the root of the
+repository); `user` and other fields are ignored, since the scripts only read.
+`sync-config.json` is in `.gitignore`: never commit it, and keep it private
+(`chmod 600`, the script warns otherwise). The token is a *fine-grained* one limited to
+`distro-tools-private` with **Contents: read-only**; it is handed to git through the
+environment only, never on the command line nor in the clone's `.git/config`.
+
+## Options
+
+| Option | |
+|---|---|
+| `--system` / `--user` | `/usr/share` (default as root) / `~/.local/share` (default otherwise) |
+| `--de DESKTOP` | `kde gnome cinnamon budgie mate xfce lxqt lxde fluxbox openbox icewm jwm niri all` |
+| `-c`, `--collection NAME` | only one folder of `wallpapers/` |
+| `-f`, `--folder NAME` | sub-folder of `backgrounds/` (default `custom`) |
+| `-s`, `--set WHAT` | with `install`: also set it (`random`, number, title, file name, path) |
+| `-y`, `--yes` / `-n`, `--dry-run` / `--no-tui` | no questions / show only / plain prompts |
+| `--private DIR` / `--token-file FILE` / `--no-private` | private wallpapers: see above |
 
 ---
 
