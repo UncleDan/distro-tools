@@ -304,8 +304,11 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
   `--target fluxbox` skips detection and confirmation (`--target none` = no filter),
   `--desktop-filter strict` also leaves out Qt applications (e.g. VLC) on GTK desktops,
   `--desktop-filter off` disables it, `--max-deps MB` sets the dependency limit on any
-  desktop (`0` = no limit). Without `--max-deps`, an interactive run asks for the limit
-  right after the desktop confirmation (proposing 150 MB on light desktops, 0 elsewhere).
+  desktop and **`--no-max-deps`** (or `--max-deps 0`/`none`) removes it, also on light
+  desktops and with `-y`, keeping the rest of the filter. Without them, an interactive run
+  asks right after the desktop confirmation, with an explicit **No limit** choice next to
+  the proposed one (150 MB on light desktops, no limit elsewhere) and another value; in
+  plain mode type a number, or `none`.
   Flatpaks are not filtered: they bring their own runtimes.
 - Different user name on the new machine: `--map daniele:dan`. Paths inside the
   home are moved accordingly (also inside `.desktop` files).
@@ -325,7 +328,7 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
 | `-n` / `--dry-run` | print the commands, change nothing |
 | `--map OLD:NEW` | user mapping (repeatable) |
 | `--to-system` | install per-user items system-wide |
-| `--target DESKTOP` / `--desktop-filter normal\|strict\|off` / `--max-deps MB` | desktop filter (see above) |
+| `--target DESKTOP` / `--desktop-filter normal\|strict\|off` / `--max-deps MB` / `--no-max-deps` | desktop filter (see above) |
 | `--lang it` | language of the Mozilla downloads |
 | `--no-tui` | plain y/n questions instead of whiptail |
 
