@@ -1,4 +1,5 @@
 #!/bin/bash
+# rename-distro.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-20-19
 # ===========================================================================
 #  rename-distro.sh  -  distribution branding editor
 # ---------------------------------------------------------------------------
@@ -9,6 +10,7 @@
 #    ./rename-distro.sh apply "Name" [Ver] [ID]    back up, then rewrite
 #    ./rename-distro.sh restore                    put a backup back
 #    ./rename-distro.sh                            ask what to do
+#    ./rename-distro.sh apply --name "My OS" --ver 1.0 -y    no questions
 #
 #  Backups go to ./data/rename/<timestamp>/, keeping the original paths.
 #  The file list is a checkbox list:
@@ -17,7 +19,14 @@
 
 set -uo pipefail
 
-VERSION="26.08"
+VERSION="26.11"
+
+# Switches shared by every distro-tools script
+ASSUME_YES=false        # -y: no lists, default choices, "yes" to confirmations
+NONINTERACTIVE=false    # -N: like -y, and never fall back to asking anything
+ORIG_ARGS=("$@")        # for the re-run with sudo
+DRY_RUN=false           # -n: show what would be done, change nothing
+SEL_LIST=""             # selection given on the command line (ids, or "all")
 
 # Resolve symlinks, so the script still finds its own folder when it is
 # called through a link in /usr/local/bin.
@@ -61,7 +70,7 @@ tty_available() { { : < /dev/tty; } 2>/dev/null; }
 ask_yes_no() {
     local prompt="$1" default="${2:-n}" hint reply
     [ "$default" = "y" ] && hint="[Y/n]" || hint="[y/N]"
-    if ! tty_available; then
+    if $ASSUME_YES || ! tty_available; then
         [ "$default" = "y" ]; return $?
     fi
     while true; do
@@ -74,6 +83,15 @@ ask_yes_no() {
         esac
     done
 }
+
+# Final confirmation before acting: always "yes" with -y / -N.
+confirm() {   # confirm <prompt>
+    $ASSUME_YES && return 0
+    ask_yes_no "$1" n
+}
+
+# Is somebody there to answer lists and questions?
+interactive() { ! $ASSUME_YES && ! $NONINTERACTIVE && [ -t 1 ] && tty_available; }
 
 # ask_text <prompt> <default> ; result in REPLY_TEXT
 ask_text() {
@@ -92,10 +110,10 @@ ask_text() {
 # ===========================================================================
 #  Checkbox list  (cl_reset [1] for a single-choice list)
 # ===========================================================================
-CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_EXCLUSIVE=0
+CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_ID=(); CL_EXCLUSIVE=0
 
-cl_reset() { CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_EXCLUSIVE="${1:-0}"; }
-cl_add()   { CL_LABEL+=("$1"); CL_STATE+=("$2"); CL_HINT+=("${3:-}"); }
+cl_reset() { CL_LABEL=(); CL_STATE=(); CL_HINT=(); CL_ID=(); CL_EXCLUSIVE="${1:-0}"; }
+cl_add()   { CL_LABEL+=("$1"); CL_STATE+=("$2"); CL_HINT+=("${3:-}"); CL_ID+=("${4:-$1}"); }
 
 cl_draw() {
     local cur="$1" i mark line
@@ -121,8 +139,8 @@ cl_run() {
 
     section "$title"
 
-    if [ ! -t 1 ] || ! tty_available; then
-        warn "No interactive terminal, using the default selection."
+    if ! interactive; then
+        $ASSUME_YES || warn "No interactive terminal, using the default selection."
         cl_draw -1
         return 0
     fi
@@ -172,6 +190,29 @@ cl_run() {
     done
 }
 
+# cl_select <title> [what]: the selection given on the command line (SEL_LIST:
+# comma-separated ids, or "all") when there is one, otherwise the list.
+cl_select() {
+    local title="$1" what="${2:-item}" i id found
+    if [ -z "$SEL_LIST" ]; then cl_run "$title"; return; fi
+    for id in ${SEL_LIST//,/ }; do
+        [ "$id" = "all" ] && continue
+        found=0
+        for i in "${!CL_ID[@]}"; do [ "${CL_ID[$i]}" = "$id" ] && found=1; done
+        [ "$found" = "1" ] || die "Unknown or unavailable $what: $id (available: ${CL_ID[*]})"
+    done
+    for i in "${!CL_ID[@]}"; do
+        if [ "$SEL_LIST" = "all" ] || [[ ",$SEL_LIST," == *",${CL_ID[$i]},"* ]]; then
+            CL_STATE[$i]=1
+        else
+            CL_STATE[$i]=0
+        fi
+    done
+    section "$title"
+    cl_draw -1
+    return 0
+}
+
 # ===========================================================================
 #  Target files
 # ===========================================================================
@@ -184,6 +225,13 @@ else
 fi
 
 FILES=("$OS_RELEASE" /etc/lsb-release /etc/issue /etc/issue.net /etc/motd)
+
+file_id() {   # id used by --files
+    case "$1" in
+        */os-release) printf 'os-release' ;;
+        *)            basename "$1" ;;
+    esac
+}
 
 label_of() {
     case "$1" in
@@ -259,20 +307,30 @@ run_restore() {
     while IFS= read -r s; do [ -n "$s" ] && sessions+=("$s"); done < <(list_sessions)
     [ "${#sessions[@]}" -eq 0 ] && die "No backup found in $BACKUP_DIR."
 
-    cl_reset 1
-    local i first=1 n
-    for i in "${sessions[@]}"; do
-        n="$(find "$BACKUP_DIR/$i" -type f | wc -l)"
-        cl_add "$i" "$first" "$n file(s)"
-        first=0
-    done
-    cl_run "Which backup do you want to restore?" || bye "Cancelled."
-
-    local pick="" idx=0
-    for i in "${sessions[@]}"; do
-        [ "${CL_STATE[$idx]}" = "1" ] && pick="$i"
-        idx=$((idx+1))
-    done
+    local i first=1 n pick="" idx=0
+    if [ -n "$RESTORE_PICK" ]; then
+        # --backup TIMESTAMP | latest
+        if [ "$RESTORE_PICK" = "latest" ]; then
+            pick="${sessions[0]}"
+        else
+            for i in "${sessions[@]}"; do [ "$i" = "$RESTORE_PICK" ] && pick="$i"; done
+            [ -n "$pick" ] || die "Backup not found: $RESTORE_PICK (available: ${sessions[*]})"
+        fi
+        section "Backup"
+        info "$pick"
+    else
+        cl_reset 1
+        for i in "${sessions[@]}"; do
+            n="$(find "$BACKUP_DIR/$i" -type f | wc -l)"
+            cl_add "$i" "$first" "$n file(s)"
+            first=0
+        done
+        cl_run "Which backup do you want to restore?" || bye "Cancelled."
+        for i in "${sessions[@]}"; do
+            [ "${CL_STATE[$idx]}" = "1" ] && pick="$i"
+            idx=$((idx+1))
+        done
+    fi
     [ -z "$pick" ] && bye "Nothing selected."
 
     local src="$BACKUP_DIR/$pick" f target
@@ -283,7 +341,8 @@ run_restore() {
     done < <(find "$src" -type f | sort)
 
     printf '\n'
-    ask_yes_no "Restore these files over the current ones?" n || bye "Cancelled."
+    if $DRY_RUN; then printf '\n'; warn "Dry run — nothing restored."; printf '\n'; exit 0; fi
+    confirm "Restore these files over the current ones?" || bye "Cancelled."
 
     section "Restoring"
     while IFS= read -r f; do
@@ -310,6 +369,9 @@ run_apply() {
 
     # ---- values ----------------------------------------------------------
     if [ -z "$new_name" ]; then
+        if $NONINTERACTIVE || ! tty_available; then
+            die "A name is required: --name \"My OS\" (or apply \"My OS\")."
+        fi
         section "New identity"
         ask_text "Distribution name:" ""
         new_name="$REPLY_TEXT"
@@ -329,12 +391,12 @@ run_apply() {
     local f
     for f in "${FILES[@]}"; do
         if [ -f "$f" ]; then
-            cl_add "$(label_of "$f")" 1 "$f"
+            cl_add "$(label_of "$f")" 1 "$f" "$(file_id "$f")"
         else
-            cl_add "$(label_of "$f")" 0 "not present"
+            cl_add "$(label_of "$f")" 0 "not present" "$(file_id "$f")"
         fi
     done
-    cl_run "Select the files to rewrite" || bye "Cancelled."
+    cl_select "Select the files to rewrite" file || bye "Cancelled."
 
     local -a todo=()
     local idx=0
@@ -368,7 +430,8 @@ run_apply() {
     warn "/etc/issue, /etc/issue.net and /etc/motd are replaced, not edited:"
     detail "any custom banner in them is lost (the backup keeps the original)."
     printf '\n'
-    ask_yes_no "Apply these changes?" n || bye "Cancelled."
+    if $DRY_RUN; then warn "Dry run — nothing written."; printf '\n'; exit 0; fi
+    confirm "Apply these changes?" || bye "Cancelled."
 
     # ---- backup ----------------------------------------------------------
     section "Backup"
@@ -418,9 +481,10 @@ run_apply() {
 }
 
 need_root() {
+    $DRY_RUN && return 0
     if [ "$(id -u)" -ne 0 ]; then
         printf '%s  Root privileges are required, re-running with sudo...%s\n' "$C_DIM" "$C_RST"
-        exec sudo -- "$0" "$@"
+        exec sudo -- "$SELF" "${ORIG_ARGS[@]}"
     fi
 }
 
@@ -429,36 +493,83 @@ need_root() {
 # ===========================================================================
 usage() {
     banner "rename-distro $VERSION"
-    printf '  %sUsage:%s %s [show|apply|restore] ...\n\n' "$C_B" "$C_RST" "$(basename "$0")"
+    printf '  %sUsage:%s %s [show|apply|restore|backups] [options]\n\n' "$C_B" "$C_RST" "$(basename "$0")"
     printf '    %sshow%s                          print the current values\n' "$C_B" "$C_RST"
-    printf '    %sapply%s "Name" [Ver] [ID]       back up, then rewrite\n' "$C_B" "$C_RST"
-    printf '    %srestore%s                       put a previous backup back\n\n' "$C_B" "$C_RST"
-    printf '  With no argument the action is asked interactively.\n'
-    printf '  %sapply%s without a name asks for the values one by one.\n\n' "$C_B" "$C_RST"
-    printf '  Backups: %s\n\n' "$BACKUP_DIR/<timestamp>/"
+    printf '    %sapply%s ["Name" [Ver] [ID]]     back up, then rewrite\n' "$C_B" "$C_RST"
+    printf '    %srestore%s                       put a previous backup back\n' "$C_B" "$C_RST"
+    printf '    %sbackups%s                       list the backups\n\n' "$C_B" "$C_RST"
+    printf '  %sapply%s\n' "$C_B" "$C_RST"
+    printf '    %s--name NAME%s  %s--ver VER%s  %s--id ID%s   the new identity\n' "$C_B" "$C_RST" "$C_B" "$C_RST" "$C_B" "$C_RST"
+    printf '    %s--files LIST%s   os-release,lsb-release,issue,issue.net,motd (default: those present)\n' "$C_B" "$C_RST"
+    printf '  %srestore%s\n' "$C_B" "$C_RST"
+    printf '    %s--backup TS%s    a timestamp from "backups", or %slatest%s\n' "$C_B" "$C_RST" "$C_B" "$C_RST"
+    printf '  %sCommon%s\n' "$C_B" "$C_RST"
+    printf '    %s-y, --yes%s               no lists, default choices, yes to confirmations\n' "$C_B" "$C_RST"
+    printf '    %s-N, --non-interactive%s   like -y and never ask (name and action required)\n' "$C_B" "$C_RST"
+    printf '    %s-n, --dry-run%s           show what would be done, change nothing\n' "$C_B" "$C_RST"
+    printf '    %s-h, --help%s / %s-V, --version%s\n\n' "$C_B" "$C_RST" "$C_B" "$C_RST"
+    printf '  With no action it is asked interactively; %sapply%s without a name asks for the values.\n' "$C_B" "$C_RST"
+    printf '  Backups: %s\n' "$BACKUP_DIR/<timestamp>/"
+    printf '  Example: %ssudo %s apply --name "My OS" --ver 1.0 -y%s\n\n' "$C_DIM" "$(basename "$0")" "$C_RST"
 }
 
-MODE="${1:-}"
+MODE="" RESTORE_PICK=""
+declare -a POS=()
+NEW_NAME="" NEW_VER="" NEW_ID=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        show|apply|restore|backups) [ -z "$MODE" ] && MODE="$1" || POS+=("$1") ;;
+        --name)       shift; NEW_NAME="${1:-}" ;;
+        --ver|--release) shift; NEW_VER="${1:-}" ;;
+        --id)         shift; NEW_ID="${1:-}" ;;
+        --files)      shift; [ -n "${1:-}" ] || die "--files needs a list."; SEL_LIST="$1" ;;
+        --backup)     shift; [ -n "${1:-}" ] || die "--backup needs a timestamp or 'latest'."; RESTORE_PICK="$1" ;;
+        -y|--yes)     ASSUME_YES=true ;;
+        -N|--non-interactive) ASSUME_YES=true; NONINTERACTIVE=true ;;
+        -n|--dry-run) DRY_RUN=true ;;
+        -V|--version) printf 'rename-distro %s\n' "$VERSION"; exit 0 ;;
+        -h|--help|help) usage; exit 0 ;;
+        -*)           usage; die "Unknown option: $1" ;;
+        *)            POS+=("$1") ;;
+    esac
+    shift
+done
+# Positional values: apply "Name" [Ver] [ID]  (also without "apply", as before)
+if [ "${#POS[@]}" -gt 0 ]; then
+    [ -z "$MODE" ] && MODE="apply"
+    [ "$MODE" = "apply" ] || die "Unexpected argument: ${POS[0]}"
+    [ -z "$NEW_NAME" ] && NEW_NAME="${POS[0]:-}"
+    [ -z "$NEW_VER" ]  && NEW_VER="${POS[1]:-}"
+    [ -z "$NEW_ID" ]   && NEW_ID="${POS[2]:-}"
+fi
+$DRY_RUN && [ -n "$MODE" ] && [ "$MODE" != "show" ] && [ "$MODE" != "backups" ] && warn "Dry run — nothing will be written."
 
 case "$MODE" in
     show)
         banner "rename-distro $VERSION  -  CURRENT VALUES"
         show_current
         ;;
+    backups)
+        banner "rename-distro $VERSION  -  BACKUPS"
+        found=0
+        while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            found=1
+            printf '    %s  %s%s file(s)%s\n' "$s" "$C_DIM" "$(find "$BACKUP_DIR/$s" -type f | wc -l)" "$C_RST"
+        done < <(list_sessions)
+        [ "$found" = "1" ] || info "No backup in $BACKUP_DIR."
+        printf '\n'
+        ;;
     apply)
-        shift
-        need_root apply "$@"
-        run_apply "${1:-}" "${2:-}" "${3:-}"
+        need_root
+        run_apply "$NEW_NAME" "$NEW_VER" "$NEW_ID"
         ;;
     restore)
-        shift
-        need_root restore "$@"
+        need_root
         run_restore
         ;;
-    -h|--help|help)
-        usage
-        ;;
     "")
+        interactive || { usage; die "Say what to do: show, apply or restore."; }
         banner "rename-distro $VERSION"
         cl_reset 1
         cl_add "Show    (current values)"          1 ""
@@ -466,14 +577,9 @@ case "$MODE" in
         cl_add "Restore (undo from a backup)"      0 ""
         cl_run "What do you want to do?" || bye "Cancelled."
         if   [ "${CL_STATE[0]}" = "1" ]; then section "Current values"; show_current
-        elif [ "${CL_STATE[1]}" = "1" ]; then need_root apply;   run_apply
-        elif [ "${CL_STATE[2]}" = "1" ]; then need_root restore; run_restore
+        elif [ "${CL_STATE[1]}" = "1" ]; then ORIG_ARGS=(apply "${ORIG_ARGS[@]}"); need_root; run_apply
+        elif [ "${CL_STATE[2]}" = "1" ]; then ORIG_ARGS=(restore "${ORIG_ARGS[@]}"); need_root; run_restore
         else bye "Nothing selected."
         fi
-        ;;
-    *)
-        # Backwards compatible: rename-distro.sh "Name" [Ver] [ID]
-        need_root apply "$@"
-        run_apply "${1:-}" "${2:-}" "${3:-}"
         ;;
 esac
