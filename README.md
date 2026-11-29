@@ -303,7 +303,9 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
   back from a checklist; the rest goes into the final report.
   `--target fluxbox` skips detection and confirmation (`--target none` = no filter),
   `--desktop-filter strict` also leaves out Qt applications (e.g. VLC) on GTK desktops,
-  `--desktop-filter off` disables it, `--max-deps MB` changes the dependency limit.
+  `--desktop-filter off` disables it, `--max-deps MB` sets the dependency limit on any
+  desktop (`0` = no limit). Without `--max-deps`, an interactive run asks for the limit
+  right after the desktop confirmation (proposing 150 MB on light desktops, 0 elsewhere).
   Flatpaks are not filtered: they bring their own runtimes.
 - Different user name on the new machine: `--map daniele:dan`. Paths inside the
   home are moved accordingly (also inside `.desktop` files).

@@ -1,0 +1,4 @@
+APT (desktop filter, Fluxbox): kdeconnect not installed - needs KDE Plasma libraries: libkf5coreaddons5 libkf5i18n5
+APT (desktop filter, Fluxbox): okular not installed - needs KDE Plasma libraries: libkf6parts6
+APT (desktop filter, Fluxbox): plasma-desktop not installed - part of another desktop (KDE Plasma)
+APT (desktop filter, Fluxbox): thunar not installed - part of another desktop (Xfce)

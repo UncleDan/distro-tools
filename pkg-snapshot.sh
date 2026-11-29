@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 10-46-30
+# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 10-51-14
 #
 # Save, restore and turn into an MX respin everything that is installed on a
 # Debian / MX Linux system: APT packages, APT repositories and signing keys,
@@ -969,7 +969,9 @@ Options:
       --no-desktop-filter Same as --desktop-filter off
       --max-deps MB       Leave out packages that would add more than MB of new
                           dependencies (default $LIGHT_MAX_MB on light desktops:
-                          LXDE, Fluxbox, Openbox, IceWM, JWM, niri; 0 = no limit)
+                          LXDE, Fluxbox, Openbox, IceWM, JWM, niri; 0 = no limit).
+                          Without it an interactive run asks for the limit
+                          after the desktop confirmation
       --no-tui            Plain questions instead of whiptail checklists
   -h, --help              This help
 EOF
@@ -1213,6 +1215,28 @@ choose_target() {
             if [[ $a == none ]] || desk_field "$a" 1 >/dev/null; then TARGET_DESKTOP=$a; else warn "Unknown desktop '$a': keeping $(desk_name "$TARGET_DESKTOP")"; fi
         fi
     fi
+}
+
+# choose_max_deps: asks the dependency limit (interactive runs only, when
+# --max-deps was not given); proposes 150 MB on light desktops, 0 elsewhere
+choose_max_deps() {
+    [[ -n $MAX_DEPS_MB || $TARGET_DESKTOP == none || $DESKTOP_FILTER == off ]] && return 0
+    [[ -n $ASSUME_YES || ! -t 0 ]] && return 0
+    local def=0 a
+    [[ $(desk_field "$TARGET_DESKTOP" 5) == light ]] && def=$LIGHT_MAX_MB
+    while :; do
+        if have whiptail && [[ -z $NO_TUI ]]; then
+            a=$(whiptail --title "Dependency limit" --inputbox \
+                "Leave out packages that would add more than this many MB of new dependencies on $(desk_name "$TARGET_DESKTOP").\n\n0 = no limit" \
+                12 72 "$def" 3>&1 1>&2 2>&3) || a=$def
+        else
+            read -r -p "  Dependency limit in MB (0 = no limit) [$def]: " a </dev/tty
+            a=${a:-$def}
+        fi
+        [[ $a =~ ^[0-9]+$ ]] && break
+        warn "Please type a number of MB (0 = no limit)"
+    done
+    MAX_DEPS_MB=$a
 }
 
 # desktop_filter PKG...: splits into KEPT_PKGS and EXCLUDED (pkg<TAB>reason)
@@ -1795,6 +1819,7 @@ cmd_restore() {
         fi
         det=$(detect_desktop)
         choose_target "$det"
+        choose_max_deps
         info "Desktop: snapshot $(desk_name "$src_desk") -> this machine $(desk_name "$TARGET_DESKTOP")"
     else
         TARGET_DESKTOP=none
