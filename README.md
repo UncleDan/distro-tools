@@ -764,6 +764,17 @@ sudo ./app-install.sh --remove zen webex     # remove, however they were install
 sudo ./app-install.sh --remove --purge -y anydesk   # with repository and key
 ```
 
+**Updating.** APT keeps the packages up to date, not the AppImages and the tarballs.
+`sudo app-install --update` (or `--update zen avidemux`) looks at the ones installed, in
+`/opt` or in the home, and downloads again only those whose source has a newer release:
+the release installed is written next to it (`.<file>.source`, `.app-install-source`),
+the one available is read from the download address (the redirect of the GitHub /
+Mozilla "latest" links, the versioned SourceForge link). A copy installed before this
+option has no such note and is downloaded once. A running program keeps working on the
+old copy until it is closed; for tarballs one previous copy (`.old-<date>`) is kept.
+pCloud updates itself (that is why it lives in the home) and Invoicex is downloaded by
+hand, so both are left out.
+
 **Removing.** `--remove` finds the application however it was installed — by this
 script or by hand: APT packages (a `.deb` too, plus language packs), Flatpak (system
 and user), Snap, AppImages in `/opt/AppImages`, `~/Applications`, `~/AppImages` or the
@@ -830,6 +841,7 @@ The checklist appears only when nothing is selected on the command line.
 | `-N`, `--non-interactive` | never ask: implies `-y` and `--no-tui`, apt with `DEBIAN_FRONTEND=noninteractive` keeping modified config files; a selection is required |
 | `--log FILE` | also write the output to a file |
 | `-n`, `--dry-run` / `-l`, `--list` | show what would be done / what is installed |
+| `-u`, `--update` | update the AppImages and tarballs already installed, when a newer release is out (see below) |
 | `-r`, `--remove` / `--purge` | remove the applications instead (see below) / also apt purge and drop their APT repository |
 
 ```bash
