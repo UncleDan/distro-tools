@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 14-37-38
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 14-44-33
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -215,7 +215,7 @@ APPS=(
     'vscodium|VSCodium|repo|codium|https://vscodium.com/|'
     'anydesk|AnyDesk|repo|anydesk|https://anydesk.com/download|'
     'webex|Webex|deb|webex|https://www.webex.com/downloads.html|'
-    'veeam|Veeam Agent for Linux|deb|veeam|https://www.veeam.com/products/free/linux.html|'
+    'veeam|Veeam Agent for Linux|local deb|veeam|https://www.veeam.com/linux-backup-download.html|'
 )
 
 app_field() {  # id field-number
@@ -744,27 +744,83 @@ deb_webex() {
     info "Webex adds no repository: run this again to update it"
 }
 
-# Veeam Agent for Linux: the veeam-release package adds Veeam's repository and
-# key, then "blksnap veeam" (kernel 5.10 and later: Debian 11+, Ubuntu 22.04+)
-# or "veeam" alone on older kernels
+# Veeam Agent for Linux. The veeam-release-deb package adds Veeam's repository
+# and key; its version decides the agent version: 1.0.x gives Agent 6.3, which
+# does not support Debian 13 (its veeamsnap module does not build on 6.12
+# kernels); 13.x gives Agent 13. The 13.x package is behind a login on
+# veeam.com: put it in ~/Downloads (or apps/veeam/ of distro-tools-private).
+# Then "blksnap veeam" (kernel 5.10+, with the running kernel's headers), or
+# "veeam" alone on older kernels - never the old veeamsnap on new kernels.
+VEEAM_POOL=https://repository.veeam.com/backup/linux/agent/dpkg/debian/public/pool/veeam/v/veeam-release-deb
+debian_major() {  # 13 for "13.2" (also MX 25) or "trixie/sid"
+    local v
+    v=$(cut -d. -f1 /etc/debian_version 2>/dev/null)
+    case $v in
+        [0-9]*) echo "$v" ;;
+        bookworm*) echo 12 ;; trixie*) echo 13 ;; forky*) echo 14 ;; *) echo 0 ;;
+    esac
+}
+veeam_release_ok() {  # version of veeam-release-deb -> fine for this system?
+    (( $(debian_major) < 13 )) && return 0
+    [[ ${1%%.*} =~ ^[0-9]+$ ]] && (( ${1%%.*} >= 13 ))
+}
+local_veeam() {
+    [[ $ARCH == amd64 ]] || { warn "Veeam Agent for Linux: only amd64 is handled here"; return 1; }
+    local f v
+    f=$(find_local veeam 'veeam-release*.deb')
+    [[ -n $f ]] || return 1                                 # not downloaded: try the public one
+    v=$(dpkg-deb -f "$f" Version 2>/dev/null)
+    if ! veeam_release_ok "$v"; then
+        warn "$f is version $v: Debian $(debian_major) needs veeam-release-deb 13 or later"; return 1
+    fi
+    info "using $f"
+    apt_update
+    apt_get install -y "$(readlink -f "$f")" || return 1
+    APT_UPDATED=""
+    veeam_install_agent
+}
 deb_veeam() {
     [[ $ARCH == amd64 ]] || { warn "Veeam Agent for Linux: only amd64 is handled here"; return 1; }
-    local pool=https://repository.veeam.com/backup/linux/agent/dpkg/debian/public/pool/veeam/v/veeam-release-deb
-    if ! repo_present repository.veeam.com; then
-        local rel
-        rel=$(curl -fsSL "$pool/" 2>/dev/null | grep -oE 'veeam-release-deb_[0-9.]+_amd64\.deb' | sort -uV | tail -n1)
-        deb_install_url "$pool/${rel:-veeam-release-deb_1.0.11_amd64.deb}" veeam-release-deb || return 1
+    local cur rel="" c
+    cur=$(dpkg-query -W -f='${Version}' veeam-release-deb 2>/dev/null)
+    if [[ -z $cur ]] || ! veeam_release_ok "$cur"; then
+        # newest public package that fits this system
+        for c in $(curl -fsSL "$VEEAM_POOL/" 2>/dev/null | grep -oE 'veeam-release-deb_[0-9.]+_amd64\.deb' | sort -urV) \
+                 veeam-release-deb_13.0.2_amd64.deb veeam-release-deb_13.0.1_amd64.deb veeam-release-deb_1.0.11_amd64.deb; do
+            c=${c#veeam-release-deb_}; c=${c%_amd64.deb}
+            veeam_release_ok "$c" || continue
+            curl -fsIL -o /dev/null "$VEEAM_POOL/veeam-release-deb_${c}_amd64.deb" 2>/dev/null && { rel=$c; break; }
+        done
+        if [[ -z $rel ]]; then
+            if (( $(debian_major) >= 13 )); then
+                todo "Veeam Agent: Debian $(debian_major) needs Agent 13. Download veeam-release-deb 13 (amd64) from https://www.veeam.com/linux-backup-download.html (free account) into ~/Downloads, then run: sudo $ME veeam"
+            else
+                todo "Veeam Agent: no veeam-release package reachable. Download it from https://www.veeam.com/linux-backup-download.html into ~/Downloads, then run: sudo $ME veeam"
+            fi
+            return 2
+        fi
+        deb_install_url "$VEEAM_POOL/veeam-release-deb_${rel}_amd64.deb" veeam-release-deb || return 1
         APT_UPDATED=""
     fi
+    veeam_install_agent
+}
+veeam_install_agent() {
     apt_update
-    local kver k1 k2 pkgs=(veeam)
+    local kver k1 k2
     kver=$(uname -r); k1=${kver%%.*}; k2=${kver#*.}; k2=${k2%%[.-]*}
-    if { (( k1 > 5 )) || (( k1 == 5 && k2 >= 10 )); } && has_candidate blksnap; then
-        pkgs=(blksnap veeam)
+    if (( k1 > 5 )) || (( k1 == 5 && k2 >= 10 )); then
+        # an old veeamsnap (Agent 6) cannot build here and blocks dpkg: take it away first
+        if dpkg -s veeamsnap >/dev/null 2>&1; then
+            warn "removing veeamsnap: it does not build on kernel $kver (blksnap replaces it)"
+            apt_get purge -y veeamsnap || return 1
+        fi
+        has_candidate blksnap || { warn "Veeam's repository offers no blksnap for this system"; return 1; }
         # blksnap is a DKMS module: it needs the headers of the running kernel
         has_candidate "linux-headers-$kver" && install_needs "linux-headers-$kver"
+        apt_get install -y blksnap veeam || { warn "see /var/lib/dkms/blksnap/*/build/make.log"; return 1; }
+    else
+        apt_install veeam
     fi
-    apt_install "${pkgs[@]}"
 }
 
 #------------------------------------------------------------------------------
@@ -1252,7 +1308,8 @@ main() {
             (( rc == 2 )) && { manual=1; break; }   # needs a manual step, already reported
             warn "$name: $method failed, trying the next method"
         done
-        (( rc == 1 )) && { fail_list+=("$name"); todo "$name could not be installed (see $(app_field "$id" 5))"; }
+        # any other exit status (apt-get gives 100) is a failure too
+        (( rc != 0 && rc != 2 )) && { fail_list+=("$name"); todo "$name could not be installed (see $(app_field "$id" 5))"; }
     done
 
     section "Summary"

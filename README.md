@@ -796,7 +796,7 @@ Thunderbird still uses it.
 | VSCodium | VSCodium APT repo | |
 | AnyDesk | AnyDesk APT repo | same key file and list as AnyDesk's own guide (`keys.anydesk.com.asc`, `anydesk-stable.list`) |
 | Webex | official `.deb` | amd64 only; it adds no repository, so run it again to update |
-| Veeam Agent for Linux | official `veeam-release` package → Veeam APT repo | amd64; `blksnap veeam` on kernel 5.10+ (Debian 11+, Ubuntu 22.04+, headers of the running kernel), `veeam` alone on older ones |
+| Veeam Agent for Linux | `veeam-release` downloaded by hand → public `veeam-release` → Veeam APT repo | amd64. Debian 13 (MX 25) needs **Agent 13**: its `veeam-release-deb_13…` is behind a free login on veeam.com, so put it in `~/Downloads` (or `apps/veeam/` of distro-tools-private); the old public 1.0.x gives Agent 6.3, whose `veeamsnap` does not build on 6.12 kernels and is never used there. `blksnap veeam` on kernel 5.10+ (headers of the running kernel), `veeam` alone on older ones; a broken `veeamsnap` is purged first |
 
 - AppImages go to `/opt/AppImages/<Name>.AppImage`, with a link in `/usr/local/bin`,
   a menu entry and the icon taken from the AppImage; tarballs go to `/opt/<app>`.
