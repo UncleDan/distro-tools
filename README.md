@@ -873,10 +873,11 @@ from any directory.
 ## Usage
 
 ```
-./install-scripts.sh              # ask what to do
-./install-scripts.sh install      # link them
-./install-scripts.sh remove       # remove the links
-./install-scripts.sh status       # show what is linked
+./install-scripts.sh                  # ask what to do
+./install-scripts.sh install          # link them
+./install-scripts.sh install --copy   # copy them (only newer releases replace a copy)
+./install-scripts.sh remove           # remove the links and the copies
+./install-scripts.sh status           # show what is installed, and which release
 ./install-scripts.sh install --dir ~/bin
 ```
 
@@ -893,6 +894,31 @@ sudo ./install-scripts.sh install --all -y
 ./install-scripts.sh install --all --dir ~/.local/bin -y
 sudo ./install-scripts.sh remove --scripts clean-cache -y
 ```
+
+## Copies (`--copy`)
+
+`install --copy` puts a real file instead of a link: `/usr/local/bin/clean-cache`,
+mode 755, without `.sh`. The release is read from the header line of each script
+(`Release 26.11 - 2026-11-29 13-20-19`):
+
+| Already in `/usr/local/bin` | What happens |
+|---|---|
+| nothing | copied |
+| a copy of an older release | **updated** (pre-ticked) |
+| the same release | left alone; made executable if it is not |
+| a copy of a newer release | left alone (`--replace` to go back) |
+| a link of this suite | replaced by the copy |
+| a file or link not from this suite | left alone unless you confirm, or `--replace` |
+
+The scripts that use files next to them (`repo-sync` with `data/repo`,
+`rename-distro` with its backups, `pkg-snapshot` with `data/snapshot`, `wallpapers`
+with `wallpapers/`, `install-scripts` itself) are listed but not ticked: a copy in
+`/usr/local/bin` would not find those files, so for them a link is better. `--all`
+copies them anyway, with a warning. `/usr/local/bin` is the place for programs
+installed by hand (`/usr/bin` belongs to the distribution's packages).
+
+In both modes the names never keep `.sh`: an old `clean-cache.sh` link pointing
+here is reported by `status` and removed by `install` and `remove`.
 
 ## Behaviour
 
