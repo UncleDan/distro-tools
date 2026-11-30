@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 14-37-38
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 16-29-34
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -38,6 +38,101 @@ warn()    { printf '  %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
 die()     { printf '%s✗ %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
 todo()    { REPORT+=("$*"); warn "$*"; }
 have()    { command -v "$1" >/dev/null 2>&1; }
+
+#------------------------------------------------------------------------------
+# Compact lists driven by the arrow keys, same look as install-scripts.sh (no
+# full-screen dialog). Drawn on /dev/tty, so they also work inside $(...).
+#   tl_reset [1]           start a list (1 = pick one)
+#   tl_add LABEL ON HINT   add a line (ON: 1 ticked / 0)
+#   tl_run TITLE           0 = confirmed (choices in TL_STATE), 1 = cancelled
+#   tl_usable              is there a terminal for it (and no --no-tui)?
+#------------------------------------------------------------------------------
+TL_LABEL=() TL_STATE=() TL_HINT=() TL_ONE=0
+tl_reset()  { TL_LABEL=(); TL_STATE=(); TL_HINT=(); TL_ONE=${1:-0}; }
+tl_add()    { TL_LABEL+=("$1"); TL_STATE+=("$2"); TL_HINT+=("${3:-}"); }
+tl_usable() { [[ -z ${NO_TUI:-} ]] && { : </dev/tty >/dev/tty; } 2>/dev/null; }
+tl_draw() {  # cursor top height
+    local cur=$1 top=$2 h=$3 n=${#TL_LABEL[@]} i w=0 cols l mark hint
+    cols=$(tput cols </dev/tty 2>/dev/null || echo 80)
+    for l in "${TL_LABEL[@]}"; do (( ${#l} > w )) && w=${#l}; done
+    (( w > cols / 2 )) && w=$(( cols / 2 ))
+    for (( i = top; i < top + h; i++ )); do
+        if [[ ${TL_STATE[i]} == 1 ]]; then
+            if [[ $TL_ONE == 1 ]]; then mark=$'\e[32m(•)\e[0m'; else mark=$'\e[32m[✓]\e[0m'; fi
+        else
+            if [[ $TL_ONE == 1 ]]; then mark=$'\e[2m( )\e[0m'; else mark=$'\e[2m[ ]\e[0m'; fi
+        fi
+        l=${TL_LABEL[i]:0:w}
+        hint=${TL_HINT[i]:0:$(( cols - w - 10 > 0 ? cols - w - 10 : 0 ))}
+        if (( i == cur )); then
+            printf '\e[2K  \e[1;36m❯\e[0m %s %-*s \e[2m%s\e[0m\n' "$mark" "$w" "$l" "$hint"
+        else
+            printf '\e[2K    %s %-*s \e[2m%s\e[0m\n' "$mark" "$w" "$l" "$hint"
+        fi
+    done
+    (( n > h )) && printf '\e[2K    \e[2m%d-%d of %d\e[0m\n' "$((top + 1))" "$((top + h))" "$n"
+    return 0
+}
+tl_run() {
+    local title=$1 n=${#TL_LABEL[@]} cur=0 top=0 h rows key rest i all lines
+    (( n )) || return 1
+    if [[ $TL_ONE == 1 ]]; then
+        for i in "${!TL_STATE[@]}"; do [[ ${TL_STATE[i]} == 1 ]] && { cur=$i; break; }; done
+    fi
+    rows=$(tput lines </dev/tty 2>/dev/null || echo 24)
+    h=$(( rows - 7 )); (( h < 5 )) && h=5; (( h > n )) && h=$n
+    (( cur >= h )) && top=$(( cur - h + 1 ))
+    lines=$h; (( n > h )) && lines=$(( h + 1 ))
+    {
+        printf '\n\e[1;34m▸ %s\e[0m\n' "$title"
+        if [[ $TL_ONE == 1 ]]; then
+            printf '  \e[1mUp/Down\e[0m move   \e[1mEnter\e[0m choose   \e[1mQ\e[0m cancel\n\n'
+        else
+            printf '  \e[1mUp/Down\e[0m move   \e[1mSpace\e[0m toggle   \e[1mA\e[0m all/none   \e[1mEnter\e[0m confirm   \e[1mQ\e[0m cancel\n\n'
+        fi
+        printf '\e[?25l'
+        tl_draw "$cur" "$top" "$h"
+    } >/dev/tty
+    trap 'printf "\e[?25h" >/dev/tty; exit 130' INT
+    while :; do
+        IFS= read -rsn1 key </dev/tty || key=q
+        case $key in
+            $'\e')
+                read -rsn2 -t 0.05 rest </dev/tty || rest=""
+                case $rest in
+                    '[A') cur=$(( (cur - 1 + n) % n )) ;;
+                    '[B') cur=$(( (cur + 1) % n )) ;;
+                    '')   key=q ;;
+                esac ;;
+            k) cur=$(( (cur - 1 + n) % n )) ;;
+            j) cur=$(( (cur + 1) % n )) ;;
+            ' ')
+                if [[ $TL_ONE == 1 ]]; then
+                    for i in "${!TL_STATE[@]}"; do TL_STATE[i]=0; done; TL_STATE[cur]=1
+                elif [[ ${TL_STATE[cur]} == 1 ]]; then TL_STATE[cur]=0
+                else TL_STATE[cur]=1; fi ;;
+            a|A)
+                if [[ $TL_ONE != 1 ]]; then
+                    all=1
+                    for i in "${!TL_STATE[@]}"; do [[ ${TL_STATE[i]} == 0 ]] && all=0; done
+                    for i in "${!TL_STATE[@]}"; do TL_STATE[i]=$(( all ? 0 : 1 )); done
+                fi ;;
+        esac
+        if [[ $key == q || $key == Q ]]; then
+            printf '\e[?25h' >/dev/tty; trap - INT; return 1
+        fi
+        if [[ -z $key ]]; then                         # Enter
+            if [[ $TL_ONE == 1 ]]; then
+                for i in "${!TL_STATE[@]}"; do TL_STATE[i]=0; done; TL_STATE[cur]=1
+            fi
+            { printf '\e[%dA' "$lines"; tl_draw -1 "$top" "$h"; printf '\e[?25h'; } >/dev/tty
+            trap - INT; return 0
+        fi
+        (( cur < top )) && top=$cur
+        (( cur >= top + h )) && top=$(( cur - h + 1 ))
+        { printf '\e[%dA' "$lines"; tl_draw "$cur" "$top" "$h"; } >/dev/tty
+    done
+}
 
 DRY_RUN="" ASSUME_YES="" FORCE="" USER_MODE="" NO_TUI="" NONINTERACTIVE="" ESR_ACTION=""
 run() {
@@ -341,11 +436,54 @@ Pin-Priority: $3
 
 # Where AppImages / tarball apps go
 appimage_dir() { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/Applications"; else echo /opt/AppImages; fi; }
-opt_dir()      { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/opt"; else echo /opt; fi; }
+# program folders: /opt for everybody, ~/.local/lib/<app> in the home (the place
+# UAPI.9 / file-hierarchy(7) give to a package's private files)
+opt_dir()      { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/lib"; else echo /opt; fi; }
 bin_dir()      { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/bin"; else echo /usr/local/bin; fi; }
 menu_dir()     { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/share/applications"; else echo /usr/local/share/applications; fi; }
 icon_dir()     { if [[ -n $USER_MODE ]]; then echo "$REAL_HOME/.local/share/icons/hicolor/256x256/apps"; else echo /usr/local/share/icons/hicolor/256x256/apps; fi; }
 own() { [[ -n $USER_MODE && $EUID -eq 0 ]] && run chown -R "$REAL_USER:" "$@"; return 0; }
+
+# Applications installed in your home by default (--system to put them in /opt):
+# pCloud updates itself and Invoicex writes in its own folder, which needs
+# them to be writable by you.
+declare -A HOME_DEFAULT=([pcloud]=1 [invoicex]=1)
+LOCATION=""         # "" = per application default | user (--user) | system (--system)
+
+# Before a home install: move a copy already in the system folders (or in the
+# old ~/.local/opt), so that its data (Invoicex) stays and there is one copy
+# only. Returns 0 if it moved one.
+move_to_home() {  # id
+    local id=$1 old new d f
+    [[ -n $USER_MODE ]] || return 1
+    case $id in
+        pcloud)   old=$(find /opt/AppImages -maxdepth 1 -type f -iname 'pcloud*.appimage' -print -quit 2>/dev/null)
+                  new="$(appimage_dir)/pCloud.AppImage" ;;
+        invoicex) old=""
+                  for d in /opt/invoicex "$REAL_HOME/.local/opt/invoicex"; do [[ -d $d ]] && { old=$d; break; }; done
+                  new="$(opt_dir)/invoicex" ;;
+        *) return 1 ;;
+    esac
+    [[ -n $old && ! -e $new ]] || return 1
+    info "moving $old to $new"
+    run install -d "${new%/*}"
+    run mv -- "$old" "$new" || return 1
+    own "$new"
+    # the system link and menu entry now point nowhere
+    for f in /usr/local/bin/"$id" /usr/local/share/applications/"$id".desktop; do
+        [[ -e $f || -L $f ]] && run rm -f -- "$f"
+    done
+    # entries that still name the old place (autostart of pCloud, menus)
+    for d in "$REAL_HOME/.config/autostart" "$REAL_HOME/.local/share/applications"; do
+        [[ -d $d ]] || continue
+        while IFS= read -r f; do
+            run sed -i "s|$old|$new|g" "$f" && info "updated $f"
+            [[ $EUID -eq 0 ]] && run chown "$REAL_USER:" "$f"      # sed -i rewrites it as root
+        done < <(grep -rlsF -- "$old" "$d")
+    done
+    return 0
+}
+
 
 write_desktop() {  # id name exec icon categories
     local f
@@ -606,6 +744,13 @@ appimage_avidemux() {
 
 local_pcloud() {
     local f
+    if move_to_home pcloud; then
+        f="$(appimage_dir)/pCloud.AppImage"
+        link_bin "$f" pcloud
+        write_desktop pcloud "pCloud" "$f" "$(appimage_icon "$f" pcloud)" "Network;FileTransfer;"
+        ok "pCloud -> $f (restart it to use the new place)"
+        return 0
+    fi
     f=$(find_local pcloud 'pcloud*' 'pCloud*')
     if [[ -z $f ]]; then
         todo "pCloud: download the AppImage from $(app_field pcloud 5) into ~/Downloads (or apps/pcloud/ of distro-tools-private), then run: sudo $ME pcloud  (or --file pcloud=/path/to/file)"
@@ -618,6 +763,10 @@ local_pcloud() {
 
 local_invoicex() {
     local f
+    if move_to_home invoicex; then
+        invoicex_launcher "$(opt_dir)/invoicex"
+        return
+    fi
     f=$(find_local invoicex 'invoicex*' 'Invoicex*')
     if [[ -z $f ]]; then
         todo "Invoicex: download the Linux package from $(app_field invoicex 5) into ~/Downloads (or apps/invoicex/ of distro-tools-private), then run: sudo $ME invoicex  (or --file invoicex=/path/to/file)"
@@ -650,18 +799,7 @@ local_invoicex() {
             # Invoicex keeps settings in its folder: let the user write there
             if [[ -z $USER_MODE ]]; then chown -R "$REAL_USER:" "$dest"; fi
             [[ -n $USER_MODE ]] && own "$dest"
-            sh=$(find "$dest" -maxdepth 2 -iname 'invoicex*.sh' -print -quit)
-            jar=$(find "$dest" -maxdepth 2 -iname 'invoicex*.jar' -print -quit)
-            if [[ -n $sh ]]; then chmod +x "$sh"; link_bin "$sh" invoicex; write_desktop invoicex Invoicex "$sh" accessories-calculator "Office;Finance;"
-            elif [[ -n $jar ]]; then
-                local launcher=$dest/invoicex-launcher.sh
-                printf '#!/bin/sh\ncd "%s" && exec java -jar "%s" "$@"\n' "$(dirname "$jar")" "$jar" > "$launcher"
-                chmod 755 "$launcher"; link_bin "$launcher" invoicex
-                write_desktop invoicex Invoicex "$launcher" accessories-calculator "Office;Finance;"
-            else
-                todo "Invoicex: extracted in $dest but no launcher found: start it by hand and tell me the file name"
-            fi
-            ok "Invoicex -> $dest" ;;
+            invoicex_launcher "$dest" ;;
         *.sh|*.run|*.bin)
             if [[ -n $NONINTERACTIVE ]]; then
                 todo "Invoicex: $f is an interactive installer, run it by hand (not started in --non-interactive mode)"
@@ -672,6 +810,25 @@ local_invoicex() {
         *)  todo "Invoicex: unknown file type: $f"; return 1 ;;
     esac
 }
+# Link, menu entry (and launcher for a bare .jar) of an Invoicex folder
+invoicex_launcher() {  # dest
+    local dest=$1 sh jar
+    if [[ -n $DRY_RUN ]]; then run link_bin "$dest/..." invoicex; return 0; fi
+    sh=$(find "$dest" -maxdepth 2 -iname 'invoicex*.sh' ! -name invoicex-launcher.sh -print -quit)
+    jar=$(find "$dest" -maxdepth 2 -iname 'invoicex*.jar' -print -quit)
+    if [[ -n $sh ]]; then chmod +x "$sh"; link_bin "$sh" invoicex; write_desktop invoicex Invoicex "$sh" accessories-calculator "Office;Finance;"
+    elif [[ -n $jar ]]; then
+        local launcher=$dest/invoicex-launcher.sh
+        printf '#!/bin/sh\ncd "%s" && exec java -jar "%s" "$@"\n' "$(dirname "$jar")" "$jar" > "$launcher"
+        chmod 755 "$launcher"; own "$launcher"; link_bin "$launcher" invoicex
+        write_desktop invoicex Invoicex "$launcher" accessories-calculator "Office;Finance;"
+    else
+        todo "Invoicex: extracted in $dest but no launcher found: start it by hand and tell me the file name"
+        return 2
+    fi
+    ok "Invoicex -> $dest"
+}
+
 apt_invoicex() { apt_update; has_candidate invoicex && apt_install invoicex; }
 
 repo_claude() {
@@ -806,7 +963,7 @@ rm_allowed() {
     local p=$1 d
     for d in /opt /opt/AppImages /usr/local/bin /usr/local/share/applications /usr/local/share/icons \
              /usr/share/applications "$REAL_HOME" "$REAL_HOME/Applications" "$REAL_HOME/AppImages" \
-             "$REAL_HOME/.local/opt" "$REAL_HOME/.local/bin" "$REAL_HOME/.local/share/applications" \
+             "$REAL_HOME/.local/lib" "$REAL_HOME/.local/opt" "$REAL_HOME/.local/bin" "$REAL_HOME/.local/share/applications" \
              "$REAL_HOME/.local/share/icons" "$REAL_HOME/.tarball-installations"; do
         [[ $p == "$d"/?* ]] && return 0
     done
@@ -865,7 +1022,7 @@ plan_remove() {  # id
     done
     [[ $id == pcloud && -f $REAL_HOME/pcloud ]] && rm_add_path "$REAL_HOME/pcloud"
     # Program folders (tarballs, unpacked by hand), also the .old-* copies
-    for d in /opt "$REAL_HOME/.local/opt" "$REAL_HOME/.tarball-installations"; do
+    for d in /opt "$REAL_HOME/.local/lib" "$REAL_HOME/.local/opt" "$REAL_HOME/.tarball-installations"; do
         [[ -d $d ]] || continue
         for n in $names; do
             while IFS= read -r -d '' f; do rm_add_path "$f"; done < <(find "$d" -maxdepth 1 -mindepth 1 \( -iname "$n" -o -iname "$n.old-*" \) -print0 2>/dev/null)
@@ -1006,7 +1163,7 @@ status_of() {  # id -> human readable
     for n in "$(appimage_dir_sys)/"* "$REAL_HOME/Applications/"*; do
         [[ -f $n && ${n,,} == *"${id,,}"* ]] && s+="appimage:$n "
     done
-    for n in "/opt/$id" "$REAL_HOME/.local/opt/$id" "$REAL_HOME/.tarball-installations/$id"; do
+    for n in "/opt/$id" "$REAL_HOME/.local/lib/$id" "$REAL_HOME/.local/opt/$id" "$REAL_HOME/.tarball-installations/$id"; do
         [[ -d $n ]] && s+="tarball:$n "
     done
     if have flatpak; then
@@ -1053,13 +1210,16 @@ choose_apps() {
         fi
     done
     (( ${#args[@]} )) || { info "Nothing to $verb"; exit 0; }
-    if have whiptail && [[ -t 0 && -z $NO_TUI ]]; then
-        local rows cols out
-        rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
-        out=$(whiptail --title "$PROG $VERSION" --separate-output \
-            --checklist "Applications to $verb (Space = select, Enter = confirm)" \
-            $((rows - 2)) $((cols - 4)) $((rows - 9)) "${args[@]}" 3>&1 1>&2 2>&3) || exit 0
-        echo "$out"
+    if tl_usable; then
+        local i
+        tl_reset
+        for ((i = 0; i < ${#args[@]}; i += 3)); do
+            tl_add "${args[i]}" "$([[ ${args[i+2]} == on ]] && echo 1 || echo 0)" "${args[i+1]}"
+        done
+        tl_run "Applications to $verb" || exit 0
+        for ((i = 0; i < ${#args[@]}; i += 3)); do
+            [[ ${TL_STATE[i/3]} == 1 ]] && echo "${args[i]}"
+        done
     else
         local i a
         for ((i = 0; i < ${#args[@]}; i += 3)); do
@@ -1098,8 +1258,12 @@ How:
                         them (e.g. --prefer tarball, --prefer appimage,repo)
       --method ID=M     Force method M for one application (same as ID:M)
       --file ID=PATH    File downloaded by hand (pCloud AppImage, Invoicex package)
-      --user            AppImages/tarballs for the current user only
-                        (~/Applications, ~/.local/opt) instead of /opt
+      --user            AppImages/tarballs of every application in your home
+                        (~/Applications, ~/.local/lib) instead of /opt
+      --system          Every application in /opt, also pCloud and Invoicex
+                        (which go in your home by default: pCloud updates itself
+                        and Invoicex writes in its folder; an existing /opt copy
+                        is moved, data included)
       --lang CODE       Language of the Mozilla language pack / tarball (e.g. it)
       --force           Replace AppImages/tarballs that are already there
       --remove-esr      Remove firefox-esr after installing Firefox
@@ -1109,7 +1273,7 @@ Removal:
   -r, --remove          Remove the APPs instead (without APPs: a checklist of the
                         installed ones; --all: every installed one), however they
                         were installed: apt/.deb, Flatpak, Snap, AppImage, folder in
-                        /opt or ~/.local/opt, links, menu entries and icons. All of
+                        /opt or ~/.local/lib, links, menu entries and icons. All of
                         it is listed before asking. Profiles and settings stay.
       --purge           Also apt purge, and remove the APT repository and its key
                         (moved to /var/backups/app-install)
@@ -1120,7 +1284,7 @@ Interaction:
   -N, --non-interactive Never ask anything: implies --yes and --no-tui, apt runs
                         with DEBIAN_FRONTEND=noninteractive and keeps modified
                         configuration files; an APP selection is required
-      --no-tui          Plain questions instead of the whiptail checklist
+      --no-tui          Plain questions instead of the arrow-key checklist
       --log FILE        Also write all the output to FILE
   -n, --dry-run         Show what would be done
   -l, --list            Show what is installed and how, then exit
@@ -1168,7 +1332,8 @@ main() {
             --log)       logfile=$2; shift ;;
             -l|--list)   list_only=1 ;;
             --file)      [[ $2 == *=* ]] || die "--file expects ID=PATH"; LOCAL_FILE[${2%%=*}]=$(readlink -f "${2#*=}"); shift ;;
-            --user)      USER_MODE=1 ;;
+            --user)      LOCATION=user ;;
+            --system)    LOCATION=system ;;
             --lang)      MOZ_LANG=$2; shift ;;
             --force)     FORCE=1 ;;
             -y|--yes)    ASSUME_YES=1 ;;
@@ -1240,6 +1405,12 @@ main() {
             methods="$first$rest"
         fi
         section "$name"
+        case $LOCATION in
+            user)   USER_MODE=1 ;;
+            system) USER_MODE="" ;;
+            *)      USER_MODE=${HOME_DEFAULT[$id]:-} ;;
+        esac
+        [[ -n $USER_MODE ]] && info "in your home ($REAL_HOME)"
         rc=1
         for method in $methods; do
             if ! declare -F "${method}_$id" >/dev/null; then

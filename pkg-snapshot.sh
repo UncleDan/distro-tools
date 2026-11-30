@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 14-03-48
+# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 15-34-24
 #
 # Save, restore and turn into an MX respin everything that is installed on a
 # Debian / MX Linux system: APT packages, APT repositories and signing keys,
@@ -47,6 +47,101 @@ todo()    { REPORT+=("$*"); warn "$*"; }
 
 is_root() { [[ $EUID -eq 0 ]]; }
 have()    { command -v "$1" >/dev/null 2>&1; }
+
+#------------------------------------------------------------------------------
+# Compact lists driven by the arrow keys, same look as install-scripts.sh (no
+# full-screen dialog). Drawn on /dev/tty, so they also work inside $(...).
+#   tl_reset [1]           start a list (1 = pick one)
+#   tl_add LABEL ON HINT   add a line (ON: 1 ticked / 0)
+#   tl_run TITLE           0 = confirmed (choices in TL_STATE), 1 = cancelled
+#   tl_usable              is there a terminal for it (and no --no-tui)?
+#------------------------------------------------------------------------------
+TL_LABEL=() TL_STATE=() TL_HINT=() TL_ONE=0
+tl_reset()  { TL_LABEL=(); TL_STATE=(); TL_HINT=(); TL_ONE=${1:-0}; }
+tl_add()    { TL_LABEL+=("$1"); TL_STATE+=("$2"); TL_HINT+=("${3:-}"); }
+tl_usable() { [[ -z ${NO_TUI:-} ]] && { : </dev/tty >/dev/tty; } 2>/dev/null; }
+tl_draw() {  # cursor top height
+    local cur=$1 top=$2 h=$3 n=${#TL_LABEL[@]} i w=0 cols l mark hint
+    cols=$(tput cols </dev/tty 2>/dev/null || echo 80)
+    for l in "${TL_LABEL[@]}"; do (( ${#l} > w )) && w=${#l}; done
+    (( w > cols / 2 )) && w=$(( cols / 2 ))
+    for (( i = top; i < top + h; i++ )); do
+        if [[ ${TL_STATE[i]} == 1 ]]; then
+            if [[ $TL_ONE == 1 ]]; then mark=$'\e[32m(•)\e[0m'; else mark=$'\e[32m[✓]\e[0m'; fi
+        else
+            if [[ $TL_ONE == 1 ]]; then mark=$'\e[2m( )\e[0m'; else mark=$'\e[2m[ ]\e[0m'; fi
+        fi
+        l=${TL_LABEL[i]:0:w}
+        hint=${TL_HINT[i]:0:$(( cols - w - 10 > 0 ? cols - w - 10 : 0 ))}
+        if (( i == cur )); then
+            printf '\e[2K  \e[1;36m❯\e[0m %s %-*s \e[2m%s\e[0m\n' "$mark" "$w" "$l" "$hint"
+        else
+            printf '\e[2K    %s %-*s \e[2m%s\e[0m\n' "$mark" "$w" "$l" "$hint"
+        fi
+    done
+    (( n > h )) && printf '\e[2K    \e[2m%d-%d of %d\e[0m\n' "$((top + 1))" "$((top + h))" "$n"
+    return 0
+}
+tl_run() {
+    local title=$1 n=${#TL_LABEL[@]} cur=0 top=0 h rows key rest i all lines
+    (( n )) || return 1
+    if [[ $TL_ONE == 1 ]]; then
+        for i in "${!TL_STATE[@]}"; do [[ ${TL_STATE[i]} == 1 ]] && { cur=$i; break; }; done
+    fi
+    rows=$(tput lines </dev/tty 2>/dev/null || echo 24)
+    h=$(( rows - 7 )); (( h < 5 )) && h=5; (( h > n )) && h=$n
+    (( cur >= h )) && top=$(( cur - h + 1 ))
+    lines=$h; (( n > h )) && lines=$(( h + 1 ))
+    {
+        printf '\n\e[1;34m▸ %s\e[0m\n' "$title"
+        if [[ $TL_ONE == 1 ]]; then
+            printf '  \e[1mUp/Down\e[0m move   \e[1mEnter\e[0m choose   \e[1mQ\e[0m cancel\n\n'
+        else
+            printf '  \e[1mUp/Down\e[0m move   \e[1mSpace\e[0m toggle   \e[1mA\e[0m all/none   \e[1mEnter\e[0m confirm   \e[1mQ\e[0m cancel\n\n'
+        fi
+        printf '\e[?25l'
+        tl_draw "$cur" "$top" "$h"
+    } >/dev/tty
+    trap 'printf "\e[?25h" >/dev/tty; exit 130' INT
+    while :; do
+        IFS= read -rsn1 key </dev/tty || key=q
+        case $key in
+            $'\e')
+                read -rsn2 -t 0.05 rest </dev/tty || rest=""
+                case $rest in
+                    '[A') cur=$(( (cur - 1 + n) % n )) ;;
+                    '[B') cur=$(( (cur + 1) % n )) ;;
+                    '')   key=q ;;
+                esac ;;
+            k) cur=$(( (cur - 1 + n) % n )) ;;
+            j) cur=$(( (cur + 1) % n )) ;;
+            ' ')
+                if [[ $TL_ONE == 1 ]]; then
+                    for i in "${!TL_STATE[@]}"; do TL_STATE[i]=0; done; TL_STATE[cur]=1
+                elif [[ ${TL_STATE[cur]} == 1 ]]; then TL_STATE[cur]=0
+                else TL_STATE[cur]=1; fi ;;
+            a|A)
+                if [[ $TL_ONE != 1 ]]; then
+                    all=1
+                    for i in "${!TL_STATE[@]}"; do [[ ${TL_STATE[i]} == 0 ]] && all=0; done
+                    for i in "${!TL_STATE[@]}"; do TL_STATE[i]=$(( all ? 0 : 1 )); done
+                fi ;;
+        esac
+        if [[ $key == q || $key == Q ]]; then
+            printf '\e[?25h' >/dev/tty; trap - INT; return 1
+        fi
+        if [[ -z $key ]]; then                         # Enter
+            if [[ $TL_ONE == 1 ]]; then
+                for i in "${!TL_STATE[@]}"; do TL_STATE[i]=0; done; TL_STATE[cur]=1
+            fi
+            { printf '\e[%dA' "$lines"; tl_draw -1 "$top" "$h"; printf '\e[?25h'; } >/dev/tty
+            trap - INT; return 0
+        fi
+        (( cur < top )) && top=$cur
+        (( cur >= top + h )) && top=$(( cur - h + 1 ))
+        { printf '\e[%dA' "$lines"; tl_draw "$cur" "$top" "$h"; } >/dev/tty
+    done
+}
 
 DRY_RUN=""
 # run CMD...: execute, or only print it in --dry-run mode
@@ -974,7 +1069,7 @@ Options:
                           for the limit after the desktop confirmation
       --no-max-deps       No dependency limit, on any desktop, without asking
                           (same as --max-deps 0; the desktop filter stays on)
-      --no-tui            Plain questions instead of whiptail checklists
+      --no-tui            Plain questions instead of the arrow-key lists
   -h, --help              This help
 EOF
 }
@@ -1063,17 +1158,13 @@ choose_items() {
         done
         return 0
     fi
-    if have whiptail && [[ -z $NO_TUI ]]; then
-        local args=() out n rows cols
+    if tl_usable; then
+        tl_reset
         for i in "${!ITEM_KEYS[@]}"; do
-            args+=("$((i + 1))" "${ITEM_KEYS[i]}  ${ITEM_DESC[i]}" "${ITEM_ON[i]}")
+            tl_add "${ITEM_KEYS[i]}" "$([[ ${ITEM_ON[i]} == on ]] && echo 1 || echo 0)" "${ITEM_DESC[i]}"
         done
-        rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
-        out=$(whiptail --title "$title" --separate-output \
-              --checklist "Space = select/deselect, Enter = confirm, Esc = skip" \
-              $((rows - 2)) $((cols - 4)) $((rows - 10)) "${args[@]}" 3>&1 1>&2 2>&3) \
-            || { warn "$title: nothing selected"; return 0; }
-        for n in $out; do SELECTED+=("${ITEM_KEYS[n - 1]}"); done
+        tl_run "$title" || { warn "$title: nothing selected"; return 0; }
+        for i in "${!ITEM_KEYS[@]}"; do [[ ${TL_STATE[i]} == 1 ]] && SELECTED+=("${ITEM_KEYS[i]}"); done
     else
         local a def
         for i in "${!ITEM_KEYS[@]}"; do
@@ -1200,16 +1291,20 @@ choose_target() {
     TARGET_DESKTOP=$detected
     [[ $detected == unknown ]] && TARGET_DESKTOP=none
     if [[ -n $ASSUME_YES || ! -t 0 ]]; then return; fi
-    if have whiptail && [[ -z $NO_TUI ]]; then
-        local args=() out
+    if tl_usable; then
+        local -a ids=()
+        tl_reset 1
         for e in "${DESKTOPS[@]}"; do
             IFS='|' read -r id name _ _ _ _ <<<"$e"
-            args+=("$id" "$name$([[ $id == "$detected" ]] && echo '   (detected)')" "$([[ $id == "$TARGET_DESKTOP" ]] && echo on || echo off)")
+            ids+=("$id")
+            tl_add "$name" "$([[ $id == "$TARGET_DESKTOP" ]] && echo 1 || echo 0)" "$([[ $id == "$detected" ]] && echo detected)"
         done
-        args+=(none "No filter: restore every package" "$([[ $TARGET_DESKTOP == none ]] && echo on || echo off)")
-        out=$(whiptail --title "Desktop of this machine" --radiolist \
-            "Detected: $(desk_name "$detected"). Packages that need another desktop will be left out." \
-            22 72 13 "${args[@]}" 3>&1 1>&2 2>&3) && TARGET_DESKTOP=$out
+        ids+=(none)
+        tl_add "No filter" "$([[ $TARGET_DESKTOP == none ]] && echo 1 || echo 0)" "restore every package"
+        info "Detected: $(desk_name "$detected"). Packages that need another desktop will be left out."
+        if tl_run "Desktop of this machine"; then
+            for i in "${!ids[@]}"; do [[ ${TL_STATE[i]} == 1 ]] && TARGET_DESKTOP=${ids[i]}; done
+        fi
     else
         local a
         read -r -p "  Desktop of this machine: $(desk_name "$TARGET_DESKTOP"). Enter to confirm, or type another (kde xfce lxde fluxbox ... none): " a </dev/tty
@@ -1233,27 +1328,28 @@ max_deps_value() {
 choose_max_deps() {
     [[ -n $MAX_DEPS_MB || $TARGET_DESKTOP == none || $DESKTOP_FILTER == off ]] && return 0
     [[ -n $ASSUME_YES || ! -t 0 ]] && return 0
-    local def=0 a v where
+    local def=0 a v where i
     [[ $(desk_field "$TARGET_DESKTOP" 5) == light ]] && def=$LIGHT_MAX_MB
     where=$(desk_name "$TARGET_DESKTOP")
-    if have whiptail && [[ -z $NO_TUI ]]; then
-        local -a items=()
-        (( def )) && items+=(default "Leave out packages adding more than $def MB of dependencies")
-        items+=(none "No limit: install them whatever they bring in"
-                custom "Another limit in MB...")
-        a=$(whiptail --title "Dependency limit" --default-item "$( (( def )) && echo default || echo none)" --menu \
-            "Packages that would add many MB of new dependencies on $where:" \
-            13 76 3 "${items[@]}" 3>&1 1>&2 2>&3) || a=$( (( def )) && echo default || echo none)
+    if tl_usable; then
+        local -a keys=()
+        tl_reset 1
+        if (( def )); then keys+=(default); tl_add "$def MB" 1 "leave out packages adding more than $def MB of dependencies"; fi
+        keys+=(none custom)
+        tl_add "No limit" "$( (( def )) && echo 0 || echo 1)" "install them whatever they bring in"
+        tl_add "Another limit" 0 "type the MB"
+        a=$( (( def )) && echo default || echo none)
+        if tl_run "Dependency limit on $where"; then
+            for i in "${!keys[@]}"; do [[ ${TL_STATE[i]} == 1 ]] && a=${keys[i]}; done
+        fi
         case $a in
             default) MAX_DEPS_MB=$def ;;
             none)    MAX_DEPS_MB=0 ;;
             custom)
                 while :; do
-                    a=$(whiptail --title "Dependency limit" --inputbox \
-                        "Leave out packages that would add more than this many MB of new dependencies on $where.\n\n0 or none = no limit" \
-                        12 72 "$def" 3>&1 1>&2 2>&3) || a=$def
-                    v=$(max_deps_value "$a") && break
-                    whiptail --title "Dependency limit" --msgbox "Type a number of MB, or none for no limit." 8 60
+                    read -r -p "  Limit in MB (0 or none = no limit) [$def]: " a </dev/tty || a=$def
+                    v=$(max_deps_value "${a:-$def}") && break
+                    warn "Please type a number of MB, or none for no limit"
                 done
                 MAX_DEPS_MB=$v ;;
         esac
@@ -2334,6 +2430,7 @@ diff_rows() {
     )
 }
 
+# shellcheck disable=SC2178,SC2128  # 'out' is a plain string here (an array only in the JSON helpers)
 cmd_diff() {
     local a="" b="" want_add=1 want_rm=1 all=false fmt=text out="" chans="apt flatpak snap appimage tarball repo"
     while (( $# )); do

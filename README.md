@@ -235,8 +235,7 @@ The snapshot is a **JSON manifest** plus the raw files it refers to, in a `.tgz`
 ## Requirements
 
 Requirements: `bash`, `dpkg`/`apt` (always present), `jq` to read snapshots
-(installed automatically by `restore` when missing), optional `whiptail`
-(checklists), `curl` or `wget` (Mozilla downloads), `7zip` for `--7z`,
+(installed automatically by `restore` when missing), `curl` or `wget` (Mozilla downloads), `7zip` for `--7z`,
 `dpkg-repack` for `--with-debs`.
 
 ## Usage
@@ -364,7 +363,7 @@ Sections, in order: `repos`, `apt`, `flatpak`, `snap`, `appimages`, `tarballs`, 
 | `--to-system` | install per-user items system-wide |
 | `--target DESKTOP` / `--desktop-filter normal\|strict\|off` / `--max-deps MB` / `--no-max-deps` | desktop filter (see above) |
 | `--lang it` | language of the Mozilla downloads |
-| `--no-tui` | plain y/n questions instead of whiptail |
+| `--no-tui` | plain y/n questions instead of the arrow-key lists |
 
 > Restoring a snapshot taken on MX onto plain Debian (or vice versa) works, but
 > check the repository checklist: MX repositories on Debian are usually not what you want.
@@ -424,8 +423,8 @@ sudo ./pkg-snapshot.sh restore /media/usb/pkg-snapshot_old-pc_20261128-1945.tgz
 
 ## Notes
 
-- Unlike the other scripts, the checklists use `whiptail` (plain y/n questions
-  when it is missing or with `--no-tui`).
+- The lists are the same compact arrow-key lists as the other scripts (plain y/n
+  questions with `--no-tui` or without a terminal).
 - After `install-scripts.sh` it can be called simply as `pkg-snapshot`.
 
 ---
@@ -768,7 +767,7 @@ sudo ./app-install.sh --remove --purge -y anydesk   # with repository and key
 **Removing.** `--remove` finds the application however it was installed — by this
 script or by hand: APT packages (a `.deb` too, plus language packs), Flatpak (system
 and user), Snap, AppImages in `/opt/AppImages`, `~/Applications`, `~/AppImages` or the
-home folder, program folders in `/opt`, `~/.local/opt`, `~/.tarball-installations`
+home folder, program folders in `/opt`, `~/.local/lib`, `~/.local/opt`, `~/.tarball-installations`
 (and their `.old-*` copies), the links in `/usr/local/bin` and `~/.local/bin`, menu
 entries and icons that no package owns (also a menu entry with another name whose
 `Exec` points to what goes). Everything is **listed first** and removed after a
@@ -800,7 +799,15 @@ Thunderbird still uses it.
 
 - AppImages go to `/opt/AppImages/<Name>.AppImage`, with a link in `/usr/local/bin`,
   a menu entry and the icon taken from the AppImage; tarballs go to `/opt/<app>`.
-  `--user` uses `~/Applications`, `~/.local/opt`, `~/.local/bin` instead.
+  `--user` uses `~/Applications`, `~/.local/lib/<app>`, `~/.local/bin` instead
+  (`~/Applications` is where AppImageLauncher looks; `~/.local/lib/<app>` is the place
+  UAPI.9 / `file-hierarchy(7)` give to the private files of a package in the home,
+  which FHS does not cover).
+- **pCloud and Invoicex go in your home by default**: pCloud updates itself (from
+  `/opt` it says *Permission denied*) and Invoicex writes in its own folder: pCloud in
+  `~/Applications`, Invoicex in `~/.local/lib/invoicex`. A copy already in `/opt` (or in
+  the old `~/.local/opt`) is moved there, data included, with link, menu entry and
+  pCloud's autostart updated. `--system` keeps them in `/opt` like the others.
 - Repositories are written in deb822 format (`/etc/apt/sources.list.d/*.sources`) with the
   keys in `/etc/apt/keyrings`; an existing repository for the same URL is reused.
 
@@ -816,7 +823,7 @@ The checklist appears only when nothing is selected on the command line.
 | `--prefer tarball` | try these methods first for every application that has them |
 | `--remove-esr` / `--keep-esr` | what to do with `firefox-esr` after installing Firefox |
 | `--file ID=PATH` | the pCloud AppImage / Invoicex package downloaded by hand |
-| `--user` | AppImages/tarballs in `~/Applications`, `~/.local/opt`, `~/.local/bin` |
+| `--user` / `--system` | every application in your home (`~/Applications`, `~/.local/lib`, `~/.local/bin`) / every one in `/opt` |
 | `--lang it` | language pack / tarball language for the Mozilla apps |
 | `--force` | replace AppImages/tarballs already there |
 | `-y`, `--yes` | default answer to every question |
@@ -874,8 +881,8 @@ environment only, never on the command line nor in the clone's `.git/config`.
 
 ## Notes
 
-- The checklist uses `whiptail` (plain y/n questions when it is missing or with
-  `--no-tui`).
+- The checklist is the same compact arrow-key list as the other scripts (plain y/n
+  questions with `--no-tui` or without a terminal).
 - After `install-scripts.sh` it can be called simply as `app-install`.
 
 ---
