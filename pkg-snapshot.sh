@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 19-19-13
+# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 19-27-24
 #
 # Save, restore and turn into an MX respin everything that is installed on a
 # Debian / MX Linux system: APT packages, APT repositories and signing keys,
@@ -7,7 +7,7 @@
 # from tarballs (Firefox, Thunderbird, ... in /opt or in the user's home).
 #
 # Snapshot format: a JSON manifest (manifest.json) plus the raw files it refers
-# to, packed in a .tgz (default) or .7z archive. See docs/pkg-snapshot-format.md.
+# to, packed in a .7z (default) or .tgz archive. See docs/pkg-snapshot-format.md.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -211,6 +211,35 @@ ensure_jq() {
     have jq || die "jq is required to read a snapshot: sudo apt install jq"
 }
 
+# find_7z: print the first 7-Zip program that really runs. "command -v" alone is
+# not enough: /usr/bin/7z of the "7zip" package is a small wrapper that fails
+# when /usr/lib/7zip/7z is missing.
+find_7z() {
+    local c p
+    for c in 7zz 7z 7za; do
+        p=$(command -v "$c" 2>/dev/null) || continue
+        [[ -x $p ]] && "$p" i >/dev/null 2>&1 </dev/null && { printf '%s\n' "$p"; return 0; }
+    done
+    return 1
+}
+
+# ensure_7z: set SEVENZ; install (or repair) the "7zip" package (p7zip-full on older
+# releases) when running as root. Returns 1 if there is still no 7-Zip.
+ensure_7z() {
+    SEVENZ=$(find_7z) && return 0
+    if is_root && have apt-get; then
+        info "7-Zip not found: installing the 7zip package"
+        local pkg
+        for pkg in 7zip p7zip-full; do
+            apt-get install -y --reinstall "$pkg" >/dev/null 2>&1 \
+                || { apt-get update >/dev/null 2>&1 && apt-get install -y --reinstall "$pkg" >/dev/null 2>&1; } \
+                || continue
+            SEVENZ=$(find_7z) && { ok "Installed $pkg ($SEVENZ)"; return 0; }
+        done
+    fi
+    return 1
+}
+
 # jqm [jq options...] FILTER: query the manifest of the open snapshot
 jqm() { jq -r "$@" "$MANIFEST"; }
 
@@ -294,7 +323,8 @@ Run it with sudo to include every user and all system files.
 Options:
   -o, --output DIR     Where to write the archive (default: the current folder)
   -n, --name NAME      Archive base name (default: pkg-snapshot_<host>_<date>)
-      --7z             Pack as .7z instead of .tgz (needs 7z / 7zz)
+      --7z             Pack as .7z (default; needs 7-Zip, installed with sudo if missing)
+      --tgz            Pack as .tgz instead (no 7-Zip needed)
   -u, --users LIST     Only these users (comma separated). Default: all human users
       --no-users       System-wide items only (no per-user Flatpak/AppImage/...)
       --appimages MODE AppImage files to store: auto (default: those that cannot be
@@ -312,14 +342,15 @@ EOF
 }
 
 cmd_save() {
-    local outdir="" name="" use7z="" users_filter="" no_users=""
+    local outdir="" name="" use7z=1 want7z="" users_filter="" no_users=""
     local keep=""
     APPIMAGE_MODE=auto OPT_MODE=auto WITH_DEBS="" WITH_PROFILES=""
     while (( $# )); do
         case $1 in
             -o|--output)     outdir=$2; shift ;;
             -n|--name)       name=$2; shift ;;
-            --7z)            use7z=1 ;;
+            --7z)            use7z=1 want7z=1 ;;
+            --tgz)           use7z="" want7z="" ;;
             -u|--users)      users_filter=$2; shift ;;
             --no-users)      no_users=1 ;;
             --with-appimages) APPIMAGE_MODE=all ;;
@@ -351,8 +382,12 @@ cmd_save() {
     [[ -n $name ]] || name="${PROG}_${host}_${stamp}"
 
     if [[ -n $use7z ]]; then
-        SEVENZ=$(command -v 7zz || command -v 7z || command -v 7za) \
-            || die "--7z: no 7z program found (sudo apt install 7zip or p7zip-full)"
+        # checked before the (long) collection, whether .7z was asked or is the default
+        if ! ensure_7z; then
+            [[ -n $want7z ]] && die "--7z: 7-Zip is not installed or does not work (sudo apt install 7zip, or use --tgz)"
+            warn "7-Zip is not installed or does not work: packing as .tgz (sudo apt install 7zip for .7z)"
+            use7z=""
+        fi
     fi
 
     is_root || warn "Not running as root: only the current user and the readable system files will be saved (use sudo for a complete snapshot)."
@@ -973,10 +1008,9 @@ open_snapshot() {  # archive-or-directory -> sets SNAP, MANIFEST, WORK
         trap 'rm -rf "$WORK"' EXIT
         case $src in
             *.7z)
-                local z
-                z=$(command -v 7zz || command -v 7z || command -v 7za) || die "No 7z program found (sudo apt install 7zip)"
+                ensure_7z || die "7-Zip is needed to open $src: sudo apt install 7zip"
                 local rc=0
-                "$z" x -bso0 -bsp0 -y -o"$WORK" "$src" || rc=$?
+                "$SEVENZ" x -bso0 -bsp0 -y -o"$WORK" "$src" || rc=$?
                 (( rc <= 1 )) || die "Cannot extract $src (7z exit status $rc)"
                 (( rc == 0 )) || warn "7z extracted $src with warnings" ;;
             *)  tar -xf "$src" -C "$WORK" || die "Cannot extract $src" ;;
@@ -2405,7 +2439,7 @@ diff_rows() {
         self=$(readlink -f "$0")
         tmp=$(mktemp -d "/tmp/${PROG}-diff.XXXXXX")
         info "Reading the current system..." >&2
-        "$self" save -o "$tmp" -n current --appimages none --no-opt >/dev/null 2>&1 \
+        "$self" save -o "$tmp" -n current --tgz --appimages none --no-opt >/dev/null 2>&1 \
             || { rm -rf "$tmp"; die "Could not read the current system"; }
         src=$tmp/current.tgz
         trap 'rm -rf "$tmp"' RETURN
@@ -2549,7 +2583,7 @@ usage() {
 $PROG $VERSION - save / restore / respin the software of a Debian or MX Linux system
 
 Usage:
-  sudo $ME save    [options]              create a snapshot (.tgz or .7z)
+  sudo $ME save    [options]              create a snapshot (.7z or .tgz)
        $ME show    SNAPSHOT [options]     show what a snapshot contains
   sudo $ME restore SNAPSHOT [options]     reinstall everything on this machine
        $ME diff    OLD [NEW] [options]    programs added/removed, by channel

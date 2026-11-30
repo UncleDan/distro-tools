@@ -1,6 +1,6 @@
 # Snapshot format (format_version 1)
 
-A snapshot is an archive (`.tgz` by default, `.7z` with `--7z`) that contains one
+A snapshot is an archive (`.7z` by default, `.tgz` with `--tgz`) that contains one
 top directory named like the archive:
 
 ```
