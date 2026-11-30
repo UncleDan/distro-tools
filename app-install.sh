@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 16-29-34
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 16-51-49
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -537,13 +537,52 @@ appimage_icon() {  # appimage id
     echo "application-x-executable"
 }
 
+# Which release a download address gives. "latest" links (GitHub
+# .../releases/latest/download/..., download.mozilla.org) redirect to a path that
+# names the version: the last redirect without a query string (the ones after
+# it are signed CDN addresses that change every time). Other addresses
+# (SourceForge links) have the version already.
+release_key() {  # url
+    local r=""
+    case $1 in
+        */latest/*|*download.mozilla.org/*)
+            r=$(curl -fsIL -o /dev/null -D - "$1" 2>/dev/null | tr -d '\r' |
+                sed -n 's/^[Ll]ocation: *//p' | grep -v '?' | tail -n1)
+            # no versioned address (offline, site changed): unknown, never "up to date"
+            [[ -n $r ]] || return 1
+            printf '%s' "$r"; return 0 ;;
+    esac
+    printf '%s' "$1"
+}
+rel_label() { local k=${1%/*}; printf '%s/%s' "${k##*/}" "${1##*/}"; }
+# The release installed is written next to it, so --update can compare
+marker_of_install() {  # dest (AppImage file or program folder)
+    if [[ -d $1 ]]; then printf '%s/.app-install-source' "$1"; else printf '%s/.%s.source' "${1%/*}" "${1##*/}"; fi
+}
+write_marker() {  # dest key
+    [[ -n $DRY_RUN || -z $2 ]] && return 0
+    printf '%s\n' "$2" > "$(marker_of_install "$1")" && own "$(marker_of_install "$1")"
+}
+# --update: is DEST already at the release of URL? (also sets REL_KEY)
+up_to_date() {  # dest url
+    REL_KEY=$(release_key "$2") || { REL_KEY=""; warn "cannot tell the latest release of $2: downloading it"; return 1; }
+    [[ -e $1 && -f $(marker_of_install "$1") ]] || return 1
+    [[ $(head -n1 "$(marker_of_install "$1")") == "$REL_KEY" ]]
+}
+UPDATE_MODE="" REL_KEY=""
+
 # install_appimage ID NAME SOURCE(url or local file) CATEGORIES
 install_appimage() {
     local id=$1 name=$2 src=$3 cats=$4 dir dest icon
     dir=$(appimage_dir)
     dest=$dir/$name.AppImage
     dest=${dest// /-}
-    if [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force to replace it)"; return 0; fi
+    REL_KEY=""
+    if [[ -n $UPDATE_MODE && ! -f $src ]]; then
+        if up_to_date "$dest" "$src"; then ok "$name is up to date ($(rel_label "$REL_KEY"))"; return 0; fi
+    elif [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force to replace it, --update to update it)"; return 0
+    elif [[ ! -f $src ]]; then REL_KEY=$(release_key "$src") || REL_KEY=""
+    fi
     run install -d "$dir"
     if [[ -f $src ]]; then
         run install -m 0755 "$src" "$dest" || return 1
@@ -556,10 +595,12 @@ install_appimage() {
             download "$src" "$tmp" || { rm -f "$tmp"; return 1; }
             # sanity check: ELF + AppImage magic
             [[ $(head -c 4 "$tmp" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]] || { rm -f "$tmp"; warn "Not an AppImage: $src"; return 1; }
-            install -m 0755 "$tmp" "$dest"; rm -f "$tmp"
+            # a new file: a running copy keeps the old one until it is closed
+            install -m 0755 "$tmp" "$dest.new" && mv -f "$dest.new" "$dest"; rm -f "$tmp"
         fi
     fi
     own "$dest"
+    write_marker "$dest" "$REL_KEY"
     icon=$(appimage_icon "$dest" "$id")
     link_bin "$dest" "$id"
     write_desktop "$id" "$name" "$dest" "${icon:-$id}" "$cats"
@@ -570,7 +611,11 @@ install_appimage() {
 install_tarball() {
     local id=$1 name=$2 url=$3 cats=$4 icon_rel=$5 bin=$6 dest tmp top
     dest=$(opt_dir)/$id
-    if [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force)"; return 0; fi
+    if [[ -n $UPDATE_MODE ]]; then
+        if up_to_date "$dest" "$url"; then ok "$name is up to date ($(rel_label "$REL_KEY"))"; return 0; fi
+    elif [[ -e $dest && -z $FORCE ]]; then skip "$dest already exists (use --force to replace it, --update to update it)"; return 0
+    else REL_KEY=$(release_key "$url") || REL_KEY=""
+    fi
     info "download $url"
     if [[ -n $DRY_RUN ]]; then run tar -xf "<download>" -C "$(opt_dir)"
     else
@@ -584,8 +629,14 @@ install_tarball() {
         [[ -e $dest ]] && mv "$dest" "$dest.old-$(date +%Y%m%d%H%M%S)"
         mv "$top" "$dest"
         rm -rf "$tmp"
+        # keep only the newest previous copy (a running program may still use it)
+        local old
+        while IFS= read -r old; do
+            [[ $old == "$dest".old-* ]] && rm -rf -- "$old"
+        done < <(ls -1d "$dest".old-* 2>/dev/null | sort -r | tail -n +2)
     fi
     own "$dest"
+    write_marker "$dest" "$REL_KEY"
     link_bin "$dest/$bin" "$id"
     write_desktop "$id" "$name" "$dest/$bin" "$dest/$icon_rel" "$cats"
     ok "$name -> $dest"
@@ -1152,6 +1203,55 @@ cmd_remove() {
 }
 
 #------------------------------------------------------------------------------
+# --update: AppImages and tarballs are not updated by apt. Each one installed
+# (by this script or by hand, in /opt or in the home) is downloaded again only
+# when its source has a newer release than the one written next to it.
+# Applications that update themselves (pCloud) or come from a file downloaded
+# by hand (Invoicex) are left to themselves; APT packages to apt.
+#------------------------------------------------------------------------------
+cmd_update() {
+    local id name st item kind path methods rc=0 n=0
+    local ids=${SELECTED:-$(app_ids | tr '\n' ' ')}
+    section "$PROG $VERSION  -  UPDATE${DRY_RUN:+  [DRY RUN]}"
+    for id in $ids; do
+        name=$(app_field "$id" 2) methods=" $(app_field "$id" 3) "
+        st=$(status_of "$id")
+        for item in $st; do
+            kind=${item%%:*} path=${item#*:}
+            [[ $kind == appimage || $kind == tarball ]] || continue
+            [[ $methods == *" $kind "* ]] || {
+                case $id in
+                    pcloud)   info "$name: updates itself ($path)" ;;
+                    invoicex) info "$name: download the new version by hand, then: sudo $ME invoicex --force" ;;
+                    *)        info "$name: $path not handled by --update" ;;
+                esac
+                continue
+            }
+            # only the copies this script can name again: <dir>/<Name>.AppImage, <dir>/<id>
+            case $path in
+                /opt/AppImages/*|"$REAL_HOME"/Applications/*) USER_MODE=$([[ $path == "$REAL_HOME"/* ]] && echo 1) ;;
+                /opt/"$id"|"$REAL_HOME"/.local/lib/"$id"|"$REAL_HOME"/.local/opt/"$id") USER_MODE=$([[ $path == "$REAL_HOME"/* ]] && echo 1) ;;
+                *) info "$name: $path was not installed in a known place, skipped"; continue ;;
+            esac
+            if [[ $kind == tarball && $path == "$REAL_HOME"/.local/opt/* ]]; then
+                info "$name: $path is in the old ~/.local/opt: sudo $ME $id:tarball --user --force moves it"; continue
+            fi
+            if [[ $kind == appimage ]]; then
+                local want=${name// /-}.AppImage
+                if [[ ${path##*/} != "$want" ]]; then
+                    info "$name: $path was put there by hand (--update renews $want only): sudo $ME $id --force installs it"; continue
+                fi
+            fi
+            section "$name ($kind, $path)"
+            n=$((n + 1))
+            "${kind}_$id" || { warn "$name: update failed"; rc=1; }
+        done
+    done
+    (( n )) || info "No AppImage or tarball to update (APT packages: sudo apt upgrade)"
+    return $rc
+}
+
+#------------------------------------------------------------------------------
 # Status
 #------------------------------------------------------------------------------
 status_of() {  # id -> human readable
@@ -1269,6 +1369,11 @@ How:
       --remove-esr      Remove firefox-esr after installing Firefox
       --keep-esr        Keep firefox-esr
 
+Update:
+  -u, --update          Update the AppImages and tarballs already installed (all,
+                        or the APPs named), only when a newer release is out;
+                        apt updates the rest. pCloud updates itself.
+
 Removal:
   -r, --remove          Remove the APPs instead (without APPs: a checklist of the
                         installed ones; --all: every installed one), however they
@@ -1302,6 +1407,7 @@ Examples:
   sudo $ME --all -x teamviewer,vscode -y         all but two, default answers
   sudo $ME -N --prefer tarball firefox zen       tarballs instead of repo/AppImage
   sudo $ME -N pcloud --file pcloud=~/pcloud.AppImage
+  sudo $ME --update                              update AppImages and tarballs
   sudo $ME --remove zen webex                    remove two applications
   sudo $ME --remove --purge -y anydesk           with its repository, no question
 EOF
@@ -1320,6 +1426,7 @@ main() {
         case $1 in
             -a|--all)    all=1 ;;
             -r|--remove|--uninstall) REMOVE_MODE=1 ;;
+            -u|--update|--upgrade) UPDATE_MODE=1 ;;
             --purge)     PURGE=1 ;;
             -m|--missing) missing=1 ;;
             --apps)      IFS=, read -ra _a <<<"$2"; args+=("${_a[@]}"); shift ;;
@@ -1380,13 +1487,14 @@ main() {
             fi
             [[ " $SELECTED " == *" $id "* ]] || SELECTED+="$id "
         done
-    elif [[ -z $all && -z $missing ]]; then
+    elif [[ -z $all && -z $missing && -z $UPDATE_MODE ]]; then
         [[ -n $NONINTERACTIVE ]] && die "--non-interactive needs a selection: APP names, --apps, --all or --missing"
         SELECTED=$(choose_apps | tr '\n' ' ')
         local e
         for e in ${exclude//,/ }; do SELECTED=${SELECTED//$e /}; done
     fi
-    [[ -n ${SELECTED// /} ]] || { info "Nothing selected"; exit 0; }
+    [[ -n ${SELECTED// /} || -n $UPDATE_MODE ]] || { info "Nothing selected"; exit 0; }
+    if [[ -n $UPDATE_MODE ]]; then cmd_update; exit $?; fi
     if [[ -n $REMOVE_MODE ]]; then cmd_remove; exit $?; fi
 
     have curl || have wget || { apt_update; apt_install curl; }
