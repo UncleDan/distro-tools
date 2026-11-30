@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 19-42-42
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 14-37-38
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -768,6 +768,233 @@ deb_veeam() {
 }
 
 #------------------------------------------------------------------------------
+# Removal: finds the application however it was installed (this script, apt,
+# a .deb, Flatpak, Snap, an AppImage or a folder put there by hand), shows
+# everything it found and removes it after confirmation. User data (profiles,
+# settings in the home folder) is never touched.
+#------------------------------------------------------------------------------
+# Extra APT packages (globs allowed) and other names the application goes by
+declare -A RM_EXTRA_PKGS=(
+    [firefox]='firefox-l10n-*'
+    [thunderbird]='thunderbird-l10n-*'
+    [veeam]='blksnap veeamsnap veeam-nosnap'
+)
+declare -A RM_FLATPAK=(
+    [firefox]=org.mozilla.firefox [thunderbird]=org.mozilla.Thunderbird [zen]=app.zen_browser.zen
+    [chrome]=com.google.Chrome [teamviewer]=com.teamviewer.TeamViewer [avidemux]=org.avidemux.Avidemux
+    [anydesk]=com.anydesk.Anydesk [vscode]=com.visualstudio.code [vscodium]=com.vscodium.codium
+    [webex]=com.cisco.Webex
+)
+declare -A RM_SNAP=( [firefox]=firefox [thunderbird]=thunderbird [vscode]=code [vscodium]=codium [anydesk]=anydesk )
+# APT repositories, found by their address in any sources file (also added by hand)
+declare -A RM_REPO_URI=(
+    [firefox]=packages.mozilla.org [thunderbird]=packages.mozilla.org
+    [chrome]=dl.google.com/linux/chrome [teamviewer]=linux.teamviewer.com
+    [claude]=downloads.claude.ai/claude-desktop [vscode]=packages.microsoft.com/repos/code
+    [vscodium]=download.vscodium.com [anydesk]=deb.anydesk.com [veeam]=repository.veeam.com
+)
+# Extra names for files and folders (besides the id)
+declare -A RM_NAMES=( [chrome]='google-chrome' [vscode]='code' [vscodium]='codium' [veeam]='veeam' )
+
+PURGE=""            # --purge: apt purge, and remove the repository too
+RM_PKGS=() RM_FLAT=() RM_SNAPS=() RM_PATHS=() RM_REPOS=() RM_KEYS=()
+
+dpkg_owned() { dpkg -S "$1" >/dev/null 2>&1; }
+
+# Paths this script may delete: only inside these folders, never the folders themselves
+rm_allowed() {
+    local p=$1 d
+    for d in /opt /opt/AppImages /usr/local/bin /usr/local/share/applications /usr/local/share/icons \
+             /usr/share/applications "$REAL_HOME" "$REAL_HOME/Applications" "$REAL_HOME/AppImages" \
+             "$REAL_HOME/.local/opt" "$REAL_HOME/.local/bin" "$REAL_HOME/.local/share/applications" \
+             "$REAL_HOME/.local/share/icons" "$REAL_HOME/.tarball-installations"; do
+        [[ $p == "$d"/?* ]] && return 0
+    done
+    return 1
+}
+rm_add_path() {
+    local p
+    p=$(readlink -m "$1")
+    [[ -n $p && $p != / ]] || return 0
+    if [[ -L $1 ]]; then p=$1; fi                  # a link: remove the link itself
+    rm_allowed "$p" || return 0
+    dpkg_owned "$p" && return 0                    # belongs to a package: apt removes it
+    local x
+    for x in "${RM_PATHS[@]}"; do [[ $x == "$p" ]] && return 0; done
+    RM_PATHS+=("$p")
+}
+# is P inside one of the paths already planned for removal?
+rm_planned() {
+    local x t
+    t=$(readlink -m "$1")
+    for x in "${RM_PATHS[@]}"; do [[ $t == "$x" || $t == "$x"/* ]] && return 0; done
+    return 1
+}
+
+plan_remove() {  # id
+    local id=$1 n p f d names
+    names="$id ${RM_NAMES[$id]:-}"
+    # APT packages
+    for p in $(app_field "$id" 4) ${RM_EXTRA_PKGS[$id]:-}; do
+        while read -r n; do
+            [[ -n $n ]] && pkg_installed "$n" && [[ " ${RM_PKGS[*]} " != *" $n "* ]] && RM_PKGS+=("$n")
+        done < <(dpkg-query -W -f='${Package}\n' "$p" 2>/dev/null)
+    done
+    # Flatpak (system and user installations)
+    if have flatpak; then
+        while IFS=$'\t' read -r f d; do
+            [[ -n $f ]] || continue
+            if [[ $f == "${RM_FLATPAK[$id]:-//}" || ${f,,} == *".${id,,}" || ${f,,} == *".${id,,}."* ]]; then
+                RM_FLAT+=("$d:$f")
+            fi
+        done < <(flatpak list --app --columns=application,installation 2>/dev/null; as_real_user flatpak list --user --app --columns=application,installation 2>/dev/null)
+        mapfile -t RM_FLAT < <(printf '%s\n' "${RM_FLAT[@]}" | sort -u | sed '/^$/d')
+    fi
+    # Snap
+    if have snap; then
+        for n in ${RM_SNAP[$id]:-$id}; do
+            snap list "$n" >/dev/null 2>&1 && [[ " ${RM_SNAPS[*]} " != *" $n "* ]] && RM_SNAPS+=("$n")
+        done
+    fi
+    # AppImages
+    for d in /opt/AppImages "$REAL_HOME/Applications" "$REAL_HOME/AppImages" "$REAL_HOME"; do
+        [[ -d $d ]] || continue
+        for n in $names $(app_field "$id" 2 | tr ' ' '-'); do
+            while IFS= read -r -d '' f; do rm_add_path "$f"; done < <(find "$d" -maxdepth 1 -type f -iname "*$n*.appimage" -print0 2>/dev/null)
+        done
+    done
+    [[ $id == pcloud && -f $REAL_HOME/pcloud ]] && rm_add_path "$REAL_HOME/pcloud"
+    # Program folders (tarballs, unpacked by hand), also the .old-* copies
+    for d in /opt "$REAL_HOME/.local/opt" "$REAL_HOME/.tarball-installations"; do
+        [[ -d $d ]] || continue
+        for n in $names; do
+            while IFS= read -r -d '' f; do rm_add_path "$f"; done < <(find "$d" -maxdepth 1 -mindepth 1 \( -iname "$n" -o -iname "$n.old-*" \) -print0 2>/dev/null)
+        done
+    done
+    [[ $id == invoicex && -d $REAL_HOME/invoicex ]] && rm_add_path "$REAL_HOME/invoicex"
+    # Links in bin folders: named like the application, or pointing into what goes
+    for d in /usr/local/bin "$REAL_HOME/.local/bin"; do
+        [[ -d $d ]] || continue
+        for f in "$d"/*; do
+            [[ -L $f ]] || continue
+            n=${f##*/}
+            if [[ " $names " == *" ${n,,} "* ]] && { rm_planned "$f" || [[ ! -e $f ]]; }; then rm_add_path "$f"
+            elif rm_planned "$f"; then rm_add_path "$f"; fi
+        done
+    done
+    # Menu entries and icons not owned by a package
+    for d in /usr/local/share/applications "$REAL_HOME/.local/share/applications" /usr/share/applications; do
+        [[ -d $d ]] || continue
+        for f in "$d"/*.desktop; do
+            [[ -f $f ]] || continue
+            n=${f##*/}; n=${n%.desktop}; n=${n,,}
+            local hit=""
+            for p in $names; do [[ $n == "${p,,}" || $n == *"-${p,,}" || $n == "${p,,}-"* || $n == "appimagekit"*"${p,,}"* ]] && hit=1; done
+            local ex
+            ex=$(sed -n 's/^Exec=//p' "$f" | head -n1 | awk '{print $1}' | tr -d '"')
+            [[ -n $ex ]] && rm_planned "$ex" && hit=1
+            [[ -n $hit ]] && rm_add_path "$f"
+        done
+    done
+    for d in /usr/local/share/icons "$REAL_HOME/.local/share/icons"; do
+        [[ -d $d ]] || continue
+        for n in $names; do
+            while IFS= read -r -d '' f; do rm_add_path "$f"; done < <(find "$d" -type f -iname "$n.png" -print0 2>/dev/null)
+        done
+    done
+    # Repository (--purge only)
+    if [[ -n $PURGE && -n ${RM_REPO_URI[$id]:-} ]]; then
+        local uri=${RM_REPO_URI[$id]} other
+        # the Mozilla repository serves both Firefox and Thunderbird
+        if [[ $uri == packages.mozilla.org ]]; then
+            for other in firefox thunderbird; do
+                [[ $other == "$id" || " $SELECTED " == *" $other "* ]] && continue
+                pkg_installed "$other" && { info "packages.mozilla.org kept: $other still uses it"; return 0; }
+            done
+        fi
+        while IFS= read -r f; do
+            [[ -n $f ]] || continue
+            if dpkg_owned "$f"; then
+                n=$(dpkg -S "$f" 2>/dev/null | head -n1 | cut -d: -f1)
+                [[ " ${RM_PKGS[*]} " == *" $n "* ]] || RM_PKGS+=("$n")
+                continue
+            fi
+            [[ " ${RM_REPOS[*]} " == *" $f "* ]] || RM_REPOS+=("$f")
+            # its key, when no other source uses it
+            local k
+            for k in $(grep -oE 'signed-by=[^] ]+|Signed-By: *[^ ]+' "$f" | sed 's/.*[=:] *//'); do
+                [[ -f $k ]] && ! dpkg_owned "$k" || continue
+                if ! grep -rlsF -- "$k" /etc/apt/sources.list /etc/apt/sources.list.d/ | grep -vxF "$f" | grep -q .; then
+                    [[ " ${RM_KEYS[*]} " == *" $k "* ]] || RM_KEYS+=("$k")
+                fi
+            done
+        done < <(grep -rlsF -- "$uri" /etc/apt/sources.list.d/ 2>/dev/null)
+        [[ $uri == packages.mozilla.org && -f /etc/apt/preferences.d/mozilla ]] && RM_REPOS+=(/etc/apt/preferences.d/mozilla)
+    fi
+}
+
+ask_remove() {
+    [[ -n $ASSUME_YES ]] && return 0
+    [[ -t 0 ]] || return 1
+    local a
+    read -r -p "  $1 [y/N] " a </dev/tty
+    [[ $a == [yYsS]* ]]
+}
+
+done_ok() { [[ -n $DRY_RUN ]] || ok "$@"; }
+
+cmd_remove() {
+    local id x f
+    section "$PROG $VERSION  -  REMOVE${DRY_RUN:+  [DRY RUN]}"
+    for id in $SELECTED; do plan_remove "$id"; done
+    if (( ${#RM_PKGS[@]} + ${#RM_FLAT[@]} + ${#RM_SNAPS[@]} + ${#RM_PATHS[@]} + ${#RM_REPOS[@]} == 0 )); then
+        info "Nothing of $SELECTED found on this system"; return 0
+    fi
+    section "Will be removed"
+    (( ${#RM_PKGS[@]} ))  && info "APT packages ($([[ -n $PURGE ]] && echo purge || echo remove)): ${RM_PKGS[*]}"
+    for x in "${RM_FLAT[@]}"; do info "Flatpak (${x%%:*}): ${x#*:}"; done
+    (( ${#RM_SNAPS[@]} )) && info "Snap: ${RM_SNAPS[*]}"
+    for x in "${RM_PATHS[@]}"; do info "$x$([[ -d $x && ! -L $x ]] && echo '/  (folder)')"; done
+    for x in "${RM_REPOS[@]}" "${RM_KEYS[@]}"; do info "$x  (repository, backup in /var/backups/app-install)"; done
+    info "User data (profiles and settings in the home folder) is not touched."
+    [[ -n $PURGE || ${#RM_PKGS[@]} -eq 0 ]] || info "The APT repositories stay: --purge removes them too."
+    [[ -n $DRY_RUN ]] || ask_remove "Remove all of this?" || { info "Nothing removed"; return 0; }
+
+    local rc=0
+    if (( ${#RM_PKGS[@]} )); then
+        apt_get "$([[ -n $PURGE ]] && echo purge || echo remove)" -y "${RM_PKGS[@]}" && done_ok "APT: ${RM_PKGS[*]}" || { warn "apt-get failed"; rc=1; }
+    fi
+    for x in "${RM_FLAT[@]}"; do
+        if [[ ${x%%:*} == user ]]; then
+            if [[ -n $DRY_RUN ]]; then run flatpak uninstall --user -y "${x#*:}"
+            else as_real_user flatpak uninstall --user -y --noninteractive "${x#*:}"; fi
+        else
+            run flatpak uninstall --system -y --noninteractive "${x#*:}"
+        fi && done_ok "Flatpak ${x#*:}" || { warn "flatpak uninstall ${x#*:} failed"; rc=1; }
+    done
+    for x in "${RM_SNAPS[@]}"; do run snap remove "$x" && done_ok "Snap $x" || { warn "snap remove $x failed"; rc=1; }; done
+    for x in "${RM_PATHS[@]}"; do
+        rm_allowed "$x" || continue                  # safety: never outside the known folders
+        run rm -rf -- "$x" && done_ok "removed $x" || { warn "could not remove $x"; rc=1; }
+    done
+    if (( ${#RM_REPOS[@]} + ${#RM_KEYS[@]} )); then
+        local bk
+        bk=/var/backups/app-install/$(date +%Y%m%d-%H%M%S)
+        run install -d "$bk"
+        for x in "${RM_REPOS[@]}" "${RM_KEYS[@]}"; do
+            run mv -- "$x" "$bk/" && done_ok "repository file $x -> $bk/" || rc=1
+        done
+        APT_UPDATED=""; apt_update
+    fi
+    if [[ -z $DRY_RUN ]]; then
+        for f in /usr/local/share/applications "$REAL_HOME/.local/share/applications"; do
+            [[ -d $f ]] && have update-desktop-database && update-desktop-database -q "$f" 2>/dev/null
+        done
+    fi
+    return $rc
+}
+
+#------------------------------------------------------------------------------
 # Status
 #------------------------------------------------------------------------------
 status_of() {  # id -> human readable
@@ -783,7 +1010,12 @@ status_of() {  # id -> human readable
         [[ -d $n ]] && s+="tarball:$n "
     done
     if have flatpak; then
-        flatpak list --app --columns=application 2>/dev/null | grep -qi -- "$id" && s+="flatpak "
+        { flatpak list --app --columns=application 2>/dev/null; as_real_user flatpak list --user --app --columns=application 2>/dev/null; } |
+            grep -qiE -- "(^${RM_FLATPAK[$id]:-//}\$|\.${id}(\.|\$))" && s+="flatpak "
+    fi
+    if have snap; then
+        local sn
+        for sn in ${RM_SNAP[$id]:-$id}; do snap list "$sn" >/dev/null 2>&1 && s+="snap:$sn "; done
     fi
     [[ $id == pcloud && -f $REAL_HOME/pcloud ]] && s+="appimage:$REAL_HOME/pcloud "
     [[ $id == invoicex && -d $REAL_HOME/invoicex ]] && s+="folder:$REAL_HOME/invoicex "
@@ -809,22 +1041,29 @@ confirm() {
 }
 
 choose_apps() {
-    local args=() id st
+    local args=() id st verb=install
+    [[ -n $REMOVE_MODE ]] && verb=remove
     for id in $(app_ids); do
         st=$(status_of "$id")
-        args+=("$id" "$(app_field "$id" 2)  [$(app_field "$id" 3)]${st:+  installed: ${st%% *}}" "$([[ -z $st ]] && echo on || echo off)")
+        if [[ -n $REMOVE_MODE ]]; then
+            [[ -n $st ]] || continue
+            args+=("$id" "$(app_field "$id" 2)  installed: $st" off)
+        else
+            args+=("$id" "$(app_field "$id" 2)  [$(app_field "$id" 3)]${st:+  installed: ${st%% *}}" "$([[ -z $st ]] && echo on || echo off)")
+        fi
     done
+    (( ${#args[@]} )) || { info "Nothing to $verb"; exit 0; }
     if have whiptail && [[ -t 0 && -z $NO_TUI ]]; then
         local rows cols out
         rows=$(tput lines 2>/dev/null || echo 24); cols=$(tput cols 2>/dev/null || echo 80)
         out=$(whiptail --title "$PROG $VERSION" --separate-output \
-            --checklist "Applications to install (Space = select, Enter = confirm)" \
+            --checklist "Applications to $verb (Space = select, Enter = confirm)" \
             $((rows - 2)) $((cols - 4)) $((rows - 9)) "${args[@]}" 3>&1 1>&2 2>&3) || exit 0
         echo "$out"
     else
         local i a
         for ((i = 0; i < ${#args[@]}; i += 3)); do
-            read -r -p "  ${args[i+1]} - install? [$( [[ ${args[i+2]} == on ]] && echo Y/n || echo y/N )] " a </dev/tty
+            read -r -p "  ${args[i+1]} - $verb? [$( [[ ${args[i+2]} == on ]] && echo Y/n || echo y/N )] " a </dev/tty
             a=${a:-$( [[ ${args[i+2]} == on ]] && echo y || echo n )}
             [[ $a == [yYsS]* ]] && echo "${args[i]}"
         done
@@ -838,6 +1077,7 @@ $PROG $VERSION - install applications from the best source: official APT
 repository > official .deb > AppImage > tarball (no Flatpak, no Snap)
 
 Usage: sudo $ME [options] [APP[:METHOD]...]
+       sudo $ME --remove [--purge] [APP...]
 
 Without APPs (and without --all / --missing) a checklist is shown. Applications:
 $(for id in $(app_ids); do printf '  %-12s %-20s methods: %s\n' "$id" "$(app_field "$id" 2)" "$(app_field "$id" 3)"; done)
@@ -865,6 +1105,15 @@ How:
       --remove-esr      Remove firefox-esr after installing Firefox
       --keep-esr        Keep firefox-esr
 
+Removal:
+  -r, --remove          Remove the APPs instead (without APPs: a checklist of the
+                        installed ones; --all: every installed one), however they
+                        were installed: apt/.deb, Flatpak, Snap, AppImage, folder in
+                        /opt or ~/.local/opt, links, menu entries and icons. All of
+                        it is listed before asking. Profiles and settings stay.
+      --purge           Also apt purge, and remove the APT repository and its key
+                        (moved to /var/backups/app-install)
+
 Interaction:
   -y, --yes             Accept the default answer to every question
                         (firefox-esr is removed unless --keep-esr)
@@ -889,12 +1138,15 @@ Examples:
   sudo $ME --all -x teamviewer,vscode -y         all but two, default answers
   sudo $ME -N --prefer tarball firefox zen       tarballs instead of repo/AppImage
   sudo $ME -N pcloud --file pcloud=~/pcloud.AppImage
+  sudo $ME --remove zen webex                    remove two applications
+  sudo $ME --remove --purge -y anydesk           with its repository, no question
 EOF
 }
 
 declare -A LOCAL_FILE=() FORCED_METHOD=()
 SELECTED=""
 MOZ_LANG=""
+REMOVE_MODE=""
 
 main() {
     local list_only="" all="" missing="" exclude="" prefer="" logfile="" args=() used
@@ -903,6 +1155,8 @@ main() {
         if (( used )); then shift "$used"; continue; fi
         case $1 in
             -a|--all)    all=1 ;;
+            -r|--remove|--uninstall) REMOVE_MODE=1 ;;
+            --purge)     PURGE=1 ;;
             -m|--missing) missing=1 ;;
             --apps)      IFS=, read -ra _a <<<"$2"; args+=("${_a[@]}"); shift ;;
             -x|--exclude) exclude+=",$2"; shift ;;
@@ -943,6 +1197,7 @@ main() {
     if [[ -n $all || -n $missing ]]; then
         for id in $(app_ids); do
             [[ ",$exclude," == *",$id,"* ]] && continue
+            [[ -n $REMOVE_MODE && -z $(status_of "$id") ]] && continue
             if [[ -n $missing && -z $all && -n $(status_of "$id") ]]; then
                 skip "$(app_field "$id" 2): already installed ($(status_of "$id"))"; continue
             fi
@@ -967,6 +1222,7 @@ main() {
         for e in ${exclude//,/ }; do SELECTED=${SELECTED//$e /}; done
     fi
     [[ -n ${SELECTED// /} ]] || { info "Nothing selected"; exit 0; }
+    if [[ -n $REMOVE_MODE ]]; then cmd_remove; exit $?; fi
 
     have curl || have wget || { apt_update; apt_install curl; }
 

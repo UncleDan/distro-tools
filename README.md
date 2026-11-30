@@ -761,7 +761,25 @@ sudo ./app-install.sh firefox thunderbird zen
 sudo ./app-install.sh zen:tarball            # force a method
 ./app-install.sh --list                      # what is installed and how
 sudo ./app-install.sh --dry-run --all        # see what it would do
+sudo ./app-install.sh --remove zen webex     # remove, however they were installed
+sudo ./app-install.sh --remove --purge -y anydesk   # with repository and key
 ```
+
+**Removing.** `--remove` finds the application however it was installed — by this
+script or by hand: APT packages (a `.deb` too, plus language packs), Flatpak (system
+and user), Snap, AppImages in `/opt/AppImages`, `~/Applications`, `~/AppImages` or the
+home folder, program folders in `/opt`, `~/.local/opt`, `~/.tarball-installations`
+(and their `.old-*` copies), the links in `/usr/local/bin` and `~/.local/bin`, menu
+entries and icons that no package owns (also a menu entry with another name whose
+`Exec` points to what goes). Everything is **listed first** and removed after a
+confirmation (`-y` skips it, `-n` only shows). Files that belong to a package are left
+to apt; nothing outside those folders is deleted; profiles and settings in the home
+folder are never touched. Without APPs a checklist of the installed ones is shown;
+`--all` takes every installed one. With `--purge`, packages are purged and the APT
+repository is dropped too — found by its address in any sources file, so also one
+added by hand — together with its key when nothing else uses it; both are moved to
+`/var/backups/app-install/<date>/`. The Mozilla repository stays while Firefox or
+Thunderbird still uses it.
 
 | App | Methods, in order | Notes |
 |---|---|---|
@@ -805,6 +823,7 @@ The checklist appears only when nothing is selected on the command line.
 | `-N`, `--non-interactive` | never ask: implies `-y` and `--no-tui`, apt with `DEBIAN_FRONTEND=noninteractive` keeping modified config files; a selection is required |
 | `--log FILE` | also write the output to a file |
 | `-n`, `--dry-run` / `-l`, `--list` | show what would be done / what is installed |
+| `-r`, `--remove` / `--purge` | remove the applications instead (see below) / also apt purge and drop their APT repository |
 
 ```bash
 sudo ./app-install.sh --missing -N --log /var/log/app-install.log    # unattended
