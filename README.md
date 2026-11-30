@@ -173,13 +173,13 @@ distro-tools/
     │       ├── repo.list
     │       ├── manifest
     │       └── keys/claude-desktop-archive-keyring.asc
-    ├── rename/                     # rename-distro.sh
-    │   └── 20260809-104911/
-    │       ├── etc/{issue,issue.net,lsb-release}
-    │       └── usr/lib/os-release
-    └── snapshot/                   # pkg-snapshot.sh
-        └── pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
+    └── rename/                     # rename-distro.sh
+        └── 20260809-104911/
+            ├── etc/{issue,issue.net,lsb-release}
+            └── usr/lib/os-release
 ```
+
+(`pkg-snapshot.sh` writes its archives in the folder it is launched from.)
 
 ## Adding a repository
 
@@ -243,7 +243,7 @@ Requirements: `bash`, `dpkg`/`apt` (always present), `jq` to read snapshots
 ### 1. Save
 
 ```bash
-sudo ./pkg-snapshot.sh save                      # -> data/snapshot/pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
+sudo ./pkg-snapshot.sh save                      # -> ./pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz (current folder)
 sudo ./pkg-snapshot.sh save --all-data -o /media/usb   # also AppImages, /opt apps, local .debs
 ```
 
@@ -252,7 +252,7 @@ saves only the current user plus the readable system parts.
 
 | Option | |
 |---|---|
-| `-o DIR` / `-n NAME` | output directory (default `data/snapshot/` next to the script) / archive name |
+| `-o DIR` / `-n NAME` | output directory (default: the folder it is launched from, also with sudo; the archive belongs to the user who called sudo) / archive name |
 | `--7z` | `.7z` instead of `.tgz` |
 | `-u daniele,anna` / `--no-users` | only some users / system items only |
 | `--appimages auto\|all\|none` | AppImage files to store (default `auto`: those that cannot be downloaded again) |
@@ -952,7 +952,7 @@ mode 755, without `.sh`. The release is read from the header line of each script
 | a file or link not from this suite | left alone unless you confirm, or `--replace` |
 
 The scripts that use files next to them (`repo-sync` with `data/repo`,
-`rename-distro` with its backups, `pkg-snapshot` with `data/snapshot`, `wallpapers`
+`rename-distro` with its backups, `wallpapers`
 with `wallpapers/`, `install-scripts` itself) are listed but not ticked: a copy in
 `/usr/local/bin` would not find those files, so for them a link is better. `--all`
 copies them anyway, with a warning. `/usr/local/bin` is the place for programs
