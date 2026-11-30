@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wallpapers.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 13-55-45
+# wallpapers.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 15-34-24
 #
 # Installs the wallpapers kept in the wallpapers/ folder of this repository
 # (plus those of distro-tools-private, when available) so that the desktop's
@@ -49,6 +49,101 @@ skip()    { printf '  %s- %s%s\n' "$C_DIM" "$*" "$C_0" >&2; }
 warn()    { printf '  %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
 die()     { printf '%s✗ %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
 have()    { command -v "$1" >/dev/null 2>&1; }
+
+#------------------------------------------------------------------------------
+# Compact lists driven by the arrow keys, same look as install-scripts.sh (no
+# full-screen dialog). Drawn on /dev/tty, so they also work inside $(...).
+#   tl_reset [1]           start a list (1 = pick one)
+#   tl_add LABEL ON HINT   add a line (ON: 1 ticked / 0)
+#   tl_run TITLE           0 = confirmed (choices in TL_STATE), 1 = cancelled
+#   tl_usable              is there a terminal for it (and no --no-tui)?
+#------------------------------------------------------------------------------
+TL_LABEL=() TL_STATE=() TL_HINT=() TL_ONE=0
+tl_reset()  { TL_LABEL=(); TL_STATE=(); TL_HINT=(); TL_ONE=${1:-0}; }
+tl_add()    { TL_LABEL+=("$1"); TL_STATE+=("$2"); TL_HINT+=("${3:-}"); }
+tl_usable() { [[ -z ${NO_TUI:-} ]] && { : </dev/tty >/dev/tty; } 2>/dev/null; }
+tl_draw() {  # cursor top height
+    local cur=$1 top=$2 h=$3 n=${#TL_LABEL[@]} i w=0 cols l mark hint
+    cols=$(tput cols </dev/tty 2>/dev/null || echo 80)
+    for l in "${TL_LABEL[@]}"; do (( ${#l} > w )) && w=${#l}; done
+    (( w > cols / 2 )) && w=$(( cols / 2 ))
+    for (( i = top; i < top + h; i++ )); do
+        if [[ ${TL_STATE[i]} == 1 ]]; then
+            if [[ $TL_ONE == 1 ]]; then mark=$'\e[32m(•)\e[0m'; else mark=$'\e[32m[✓]\e[0m'; fi
+        else
+            if [[ $TL_ONE == 1 ]]; then mark=$'\e[2m( )\e[0m'; else mark=$'\e[2m[ ]\e[0m'; fi
+        fi
+        l=${TL_LABEL[i]:0:w}
+        hint=${TL_HINT[i]:0:$(( cols - w - 10 > 0 ? cols - w - 10 : 0 ))}
+        if (( i == cur )); then
+            printf '\e[2K  \e[1;36m❯\e[0m %s %-*s \e[2m%s\e[0m\n' "$mark" "$w" "$l" "$hint"
+        else
+            printf '\e[2K    %s %-*s \e[2m%s\e[0m\n' "$mark" "$w" "$l" "$hint"
+        fi
+    done
+    (( n > h )) && printf '\e[2K    \e[2m%d-%d of %d\e[0m\n' "$((top + 1))" "$((top + h))" "$n"
+    return 0
+}
+tl_run() {
+    local title=$1 n=${#TL_LABEL[@]} cur=0 top=0 h rows key rest i all lines
+    (( n )) || return 1
+    if [[ $TL_ONE == 1 ]]; then
+        for i in "${!TL_STATE[@]}"; do [[ ${TL_STATE[i]} == 1 ]] && { cur=$i; break; }; done
+    fi
+    rows=$(tput lines </dev/tty 2>/dev/null || echo 24)
+    h=$(( rows - 7 )); (( h < 5 )) && h=5; (( h > n )) && h=$n
+    (( cur >= h )) && top=$(( cur - h + 1 ))
+    lines=$h; (( n > h )) && lines=$(( h + 1 ))
+    {
+        printf '\n\e[1;34m▸ %s\e[0m\n' "$title"
+        if [[ $TL_ONE == 1 ]]; then
+            printf '  \e[1mUp/Down\e[0m move   \e[1mEnter\e[0m choose   \e[1mQ\e[0m cancel\n\n'
+        else
+            printf '  \e[1mUp/Down\e[0m move   \e[1mSpace\e[0m toggle   \e[1mA\e[0m all/none   \e[1mEnter\e[0m confirm   \e[1mQ\e[0m cancel\n\n'
+        fi
+        printf '\e[?25l'
+        tl_draw "$cur" "$top" "$h"
+    } >/dev/tty
+    trap 'printf "\e[?25h" >/dev/tty; exit 130' INT
+    while :; do
+        IFS= read -rsn1 key </dev/tty || key=q
+        case $key in
+            $'\e')
+                read -rsn2 -t 0.05 rest </dev/tty || rest=""
+                case $rest in
+                    '[A') cur=$(( (cur - 1 + n) % n )) ;;
+                    '[B') cur=$(( (cur + 1) % n )) ;;
+                    '')   key=q ;;
+                esac ;;
+            k) cur=$(( (cur - 1 + n) % n )) ;;
+            j) cur=$(( (cur + 1) % n )) ;;
+            ' ')
+                if [[ $TL_ONE == 1 ]]; then
+                    for i in "${!TL_STATE[@]}"; do TL_STATE[i]=0; done; TL_STATE[cur]=1
+                elif [[ ${TL_STATE[cur]} == 1 ]]; then TL_STATE[cur]=0
+                else TL_STATE[cur]=1; fi ;;
+            a|A)
+                if [[ $TL_ONE != 1 ]]; then
+                    all=1
+                    for i in "${!TL_STATE[@]}"; do [[ ${TL_STATE[i]} == 0 ]] && all=0; done
+                    for i in "${!TL_STATE[@]}"; do TL_STATE[i]=$(( all ? 0 : 1 )); done
+                fi ;;
+        esac
+        if [[ $key == q || $key == Q ]]; then
+            printf '\e[?25h' >/dev/tty; trap - INT; return 1
+        fi
+        if [[ -z $key ]]; then                         # Enter
+            if [[ $TL_ONE == 1 ]]; then
+                for i in "${!TL_STATE[@]}"; do TL_STATE[i]=0; done; TL_STATE[cur]=1
+            fi
+            { printf '\e[%dA' "$lines"; tl_draw -1 "$top" "$h"; printf '\e[?25h'; } >/dev/tty
+            trap - INT; return 0
+        fi
+        (( cur < top )) && top=$cur
+        (( cur >= top + h )) && top=$(( cur - h + 1 ))
+        { printf '\e[%dA' "$lines"; tl_draw "$cur" "$top" "$h"; } >/dev/tty
+    done
+}
 is_root() { [[ $EUID -eq 0 ]]; }
 
 DRY_RUN="" ASSUME_YES="" NO_TUI="" MODE="" DE="" COLLECTION="" SET_WHAT=""
@@ -544,9 +639,14 @@ choose_image() {
             args+=("$n" "$title${author:+ - $author}")
         done < <(images "${COL_DIR[$c]}")
     done
-    if have whiptail && [[ -z $NO_TUI ]]; then
+    if tl_usable; then
+        local i
         args+=(random "A random one")
-        whiptail --title "$PROG $VERSION" --menu "Wallpaper to set" 20 72 12 "${args[@]}" 3>&1 1>&2 2>&3 || exit 0
+        tl_reset 1
+        for ((i = 0; i < ${#args[@]}; i += 2)); do tl_add "${args[i+1]}" 0 ""; done
+        TL_STATE[0]=1
+        tl_run "Wallpaper to set" || exit 0
+        for ((i = 0; i < ${#args[@]}; i += 2)); do [[ ${TL_STATE[i/2]} == 1 ]] && echo "${args[i]}"; done
     else
         local i a
         for ((i = 0; i < ${#args[@]}; i += 2)); do printf '  %2s  %s\n' "${args[i]}" "${args[i+1]}" >&2; done
@@ -636,7 +736,7 @@ Options:
   -s, --set WHAT   With install: also set this wallpaper
   -y, --yes        Do not ask
   -n, --dry-run    Show what would be done
-      --no-tui     Plain questions instead of whiptail
+      --no-tui     Plain questions instead of the arrow-key lists
   -h, --help       This help
 
 $PRIVATE_HELP
@@ -652,13 +752,17 @@ EOF
 menu() {
     [[ -t 0 ]] || { usage; exit 0; }
     local c
-    if have whiptail && [[ -z $NO_TUI ]]; then
-        c=$(whiptail --title "$PROG $VERSION" --menu "Desktop: $(de_name "$(detect_de)")" 16 64 6 \
-            install "Install the wallpapers" \
-            install-set "Install and set one" \
-            set "Set one as wallpaper" \
-            list "Show the list" \
-            remove "Remove them" 3>&1 1>&2 2>&3) || exit 0
+    if tl_usable; then
+        local -a keys=(install install-set set list remove)
+        local i
+        tl_reset 1
+        tl_add "Install the wallpapers" 1 ""
+        tl_add "Install and set one" 0 ""
+        tl_add "Set one as wallpaper" 0 ""
+        tl_add "Show the list" 0 ""
+        tl_add "Remove them" 0 ""
+        tl_run "$PROG $VERSION - desktop: $(de_name "$(detect_de)")" || exit 0
+        for i in "${!keys[@]}"; do [[ ${TL_STATE[i]} == 1 ]] && c=${keys[i]}; done
     else
         read -r -p "  install / install-set / set / list / remove: " c </dev/tty
     fi
