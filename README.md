@@ -835,7 +835,7 @@ The checklist appears only when nothing is selected on the command line.
 | `--remove-esr` / `--keep-esr` | what to do with `firefox-esr` after installing Firefox |
 | `--file ID=PATH` | the pCloud AppImage / Invoicex package downloaded by hand |
 | `--user` / `--system` | every application in your home (`~/Applications`, `~/.local/lib`, `~/.local/bin`) / every one in `/opt` |
-| `--lang it` | language pack / tarball language for the Mozilla apps |
+| `--lang it` | language of Firefox / Thunderbird (language pack, tarball); default `DEFAULT_LANG="it"` at the top of the script, empty = system language; a warning when the language pack does not exist |
 | `--force` | replace AppImages/tarballs already there |
 | `-y`, `--yes` | default answer to every question |
 | `-N`, `--non-interactive` | never ask: implies `-y` and `--no-tui`, apt with `DEBIAN_FRONTEND=noninteractive` keeping modified config files; a selection is required |
