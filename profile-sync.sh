@@ -1,5 +1,5 @@
 #!/bin/bash
-# profile-sync.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-29 19-04-38
+# profile-sync.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-12-01 09-46-21
 # ===========================================================================
 #  profile-sync.sh  -  bring the portable profiles of winPenPack to Linux
 # ---------------------------------------------------------------------------
@@ -15,6 +15,8 @@
 #    ./profile-sync.sh -s /media/d/SSD512GB  source (default: that one)
 #    ./profile-sync.sh --apps thunderbird -y
 #    ./profile-sync.sh -n                    dry run, change nothing
+#    ./profile-sync.sh --documents --downloads   (separate run, with CONFERMA)
+#        X-Software\A\winPenPack\Documents\x.txt -> ~/Documenti/A/x.txt
 #
 #  The source is the drive (or folder) holding X-Software, X-Software itself
 #  or a single <letter> instance. The copy goes one way: winPenPack -> Linux.
@@ -43,6 +45,7 @@ CONFIRMED=false         # CONFERMA typed: no second question
 WITH_CACHE=false        # --include-cache
 FORCE=false             # --force: even if the program is running
 TARGET_USER=""          # --user
+FILES_KINDS=""          # --documents / --downloads: a separate run, for those only
 declare -A DEST_OVERRIDE=()   # --dest APP=DIR
 MARKER=".profile-sync"  # in every synced folder: where it comes from
 TS=$(date +%Y%m%d-%H%M%S)
@@ -513,6 +516,112 @@ check_overwrite() {  # indexes...
 }
 
 # ===========================================================================
+#  Documents and Downloads (--documents / --downloads): a separate run
+#  X-Software\<letter>\winPenPack\Documents\...  ->  ~/Documenti/<letter>/...
+#  X-Software\<letter>\winPenPack\Downloads\...  ->  ~/Scaricati/<letter>/...
+#  with the sub-folders; files only added or replaced, never deleted
+# ===========================================================================
+FILES_EXCLUDE=(desktop.ini Thumbs.db '~$*' '$RECYCLE.BIN' 'System Volume Information' '*.tmp')
+
+# Folder of the target user from ~/.config/user-dirs.dirs (XDG_<KEY>_DIR),
+# else the first existing of the names given, else the first name
+xdg_dir() {  # KEY name...
+    local key=$1 x="" n; shift
+    if [[ -r $TARGET_HOME/.config/user-dirs.dirs ]]; then
+        x=$(tr -d '\r' < "$TARGET_HOME/.config/user-dirs.dirs" | sed -n "s/^XDG_${key}_DIR=\"\\(.*\\)\"$/\\1/p" | tail -n1)
+        x=${x//\$HOME/$TARGET_HOME}
+        [[ -n $x && $x != "$TARGET_HOME" && $x != "$TARGET_HOME/" ]] && { printf '%s' "${x%/}"; return; }
+    fi
+    for n in "$@"; do [[ -d $TARGET_HOME/$n ]] && { printf '%s' "$TARGET_HOME/$n"; return; }; done
+    printf '%s' "$TARGET_HOME/$1"
+}
+
+# Instances with a winPenPack folder (also those without User, like R)
+file_instances() {  # root -> "letter<TAB>winPenPack dir" lines
+    local root=$1 d w
+    if w=$(ichild "$root" winpenpack); then printf '%s\t%s\n' "${root##*/}" "$w"; return; fi
+    [[ -d $root/X-Software ]] && root=$root/X-Software
+    for d in "$root"/*/; do
+        d=${d%/}
+        w=$(ichild "$d" winpenpack) && printf '%s\t%s\n' "${d##*/}" "$w"
+    done
+}
+
+files_rsync_opts() {
+    FOPT=(-rlt --modify-window=2)
+    local x
+    for x in "${FILES_EXCLUDE[@]}"; do FOPT+=(--exclude="$x"); done
+    $BACKUP && FOPT+=(--backup --backup-dir="$1/.profile-sync-backup/$TS")
+}
+
+files_run() {
+    local -a kinds=() srcs=() dsts=() labels=()
+    local k inst w s base
+    for k in $FILES_KINDS; do
+        if [[ $k == documents ]]; then base=$(xdg_dir DOCUMENTS Documenti Documents)
+        else base=$(xdg_dir DOWNLOAD Scaricati Downloads); fi
+        while IFS=$'\t' read -r inst w; do
+            [[ -n $inst ]] || continue
+            s=$(ichild "$w" "$k") || continue
+            [[ -n $(ls -A "$s" 2>/dev/null) ]] || continue
+            kinds+=("$k") srcs+=("$s") dsts+=("$base/$inst") labels+=("${k^} $inst")
+        done < <(file_instances "$SOURCE")
+    done
+    (( ${#srcs[@]} )) || die "No winPenPack Documents/Downloads folder with files in $SOURCE"
+
+    # what rsync would do, folder by folder
+    section "Documents and Downloads"
+    local i out new upd size total_new=0 total_upd=0
+    local -a examples=() FOPT=()
+    for i in "${!srcs[@]}"; do
+        files_rsync_opts "${dsts[$i]}"
+        out=$(as_user rsync "${FOPT[@]}" -n --stats --out-format='%i|%n' "${srcs[$i]}/" "${dsts[$i]}/" 2>&1)
+        new=$(grep -c '^>f+++++++++|' <<<"$out")
+        upd=$(grep -E '^>f' <<<"$out" | grep -vc '^>f+++++++++|')
+        size=$(sed -n 's/^Total transferred file size: \([0-9,.]*\) bytes.*/\1/p' <<<"$out" | tr -d ',.')
+        total_new=$((total_new + new)); total_upd=$((total_upd + upd))
+        info "${labels[$i]}: ${srcs[$i]#"$SOURCE"/} -> $(short "${dsts[$i]}")"
+        detail "$new new file(s), $upd to overwrite, $(numfmt --to=iec --suffix=B "${size:-0}" 2>/dev/null || echo "${size:-0} bytes") to copy"
+        while IFS='|' read -r _ s; do
+            (( ${#examples[@]} < 15 )) && examples+=("$(short "${dsts[$i]}/$s")")
+        done < <(grep -E '^>f' <<<"$out" | grep -v '^>f+++++++++|')
+    done
+    $LIST_ONLY && exit 0
+    if (( total_new + total_upd == 0 )); then ok "Everything is already up to date"; exit 0; fi
+
+    if (( total_upd )); then
+        section "Will be overwritten ($total_upd file(s) already on this PC)"
+        for s in "${examples[@]}"; do warn "$s"; done
+        (( total_upd > ${#examples[@]} )) && detail "… and $((total_upd - ${#examples[@]})) more"
+    fi
+    detail "Files only added or replaced: nothing is deleted on this PC$($BACKUP && echo '; replaced files kept in .profile-sync-backup')"
+    $DRY_RUN && exit 0
+    if $FORCE_OVERWRITE; then
+        warn "--force-overwrite: going on"
+    else
+        interactive || die "Copying Documents/Downloads needs CONFERMA: add --force-overwrite to go on without asking"
+        local a
+        printf '\n  %s?%s Type %sCONFERMA%s to copy %d file(s) (%d overwritten): ' \
+            "$C_YEL" "$C_RST" "$C_B" "$C_RST" "$((total_new + total_upd))" "$total_upd" > /dev/tty
+        read -r a < /dev/tty || a=""
+        [[ $a == CONFERMA ]] || bye "Not confirmed: nothing was changed."
+    fi
+
+    local fail_n=0
+    for i in "${!srcs[@]}"; do
+        section "${labels[$i]}"
+        files_rsync_opts "${dsts[$i]}"
+        as_user mkdir -p "${dsts[$i]}" || { fail "cannot create $(short "${dsts[$i]}")"; fail_n=$((fail_n + 1)); continue; }
+        if [[ -t 1 ]]; then as_user rsync "${FOPT[@]}" --info=progress2,stats0 "${srcs[$i]}/" "${dsts[$i]}/"
+        else as_user rsync "${FOPT[@]}" "${srcs[$i]}/" "${dsts[$i]}/"; fi \
+            && ok "$(short "${dsts[$i]}")" || { fail "rsync failed"; fail_n=$((fail_n + 1)); }
+    done
+    section "Done"
+    (( fail_n == 0 )) && ok "Documents/Downloads copied" || fail "$fail_n folder(s) failed"
+    exit $(( fail_n > 0 ))
+}
+
+# ===========================================================================
 usage() {
     cat <<USAGE
 profile-sync.sh $VERSION - bring the portable profiles of winPenPack to Linux
@@ -526,6 +635,11 @@ Usage: $0 [options]
       --profiles LIST Only these profiles (ids from --list, comma separated) / --all
       --force-overwrite  Overwrite the profiles already on this PC without asking
                       (otherwise they are listed and you type CONFERMA)
+      --documents     Instead of the profiles: copy winPenPack\Documents of each
+                      instance into ~/Documenti/<letter>/, with the sub-folders
+      --downloads     The same for winPenPack\Downloads -> ~/Scaricati/<letter>/
+                      (both together are fine). Files are added or replaced, never
+                      deleted; always confirmed with CONFERMA (or --force-overwrite)
       --no-delete     Do not delete, inside the Linux profiles, what is missing in
                       the source (default: exact mirror of each profile)
       --backup        Keep what is replaced or deleted in .profile-sync-backup/
@@ -558,6 +672,8 @@ main() {
             --profiles)     SEL_LIST=${2:-}; shift; [[ -n $SEL_LIST ]] || die "--profiles needs a list" ;;
             --all)          SEL_LIST=all ;;
             --force-overwrite) FORCE_OVERWRITE=true ;;
+            --documents)    [[ $FILES_KINDS == *documents* ]] || FILES_KINDS+=" documents" ;;
+            --downloads)    [[ $FILES_KINDS == *downloads* ]] || FILES_KINDS+=" downloads" ;;
             --no-delete)    MIRROR=false ;;
             --delete)       MIRROR=true ;;
             --backup)       BACKUP=true ;;
@@ -585,6 +701,7 @@ main() {
     banner "profile-sync - winPenPack -> Linux$($DRY_RUN && echo '  [dry run]')"
     info "Source: $SOURCE"
     info "User:   $TARGET_USER ($TARGET_HOME)"
+    [[ -n $FILES_KINDS ]] && files_run
     find_instances "$SOURCE"
     (( ${#INSTANCES[@]} )) || die "No winPenPack instance (…/winPenPack/User) in $SOURCE"
     info "Instances: ${INSTANCES[*]}"
