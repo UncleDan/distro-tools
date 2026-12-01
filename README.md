@@ -1012,6 +1012,7 @@ with `rsync` into the folder the Linux program uses.
 ./profile-sync.sh --apps thunderbird -y --force-overwrite
 ./profile-sync.sh --profiles firefox:D:D---Delta,chrome:A:UserData -y --force-overwrite
 sudo ./profile-sync.sh --user daniele      # for another user
+./profile-sync.sh --documents --downloads  # separate run: Documents and Downloads (CONFERMA)
 ```
 
 The source can be the drive holding `X-Software` (default `/media/d/SSD512GB`),
@@ -1062,6 +1063,27 @@ folder names:
 - A program that is running is skipped (`--force` to sync anyway). Every synced folder
   gets a `.profile-sync` file saying where it comes from.
 
+### Documents and Downloads
+
+`--documents` and `--downloads` (one or both) make a **separate run**: the profiles are
+not touched. Each instance's folder goes into a sub-folder with its letter, sub-folders
+included:
+
+```
+X-Software\A\winPenPack\Documents\Bologna\file.txt  ->  ~/Documenti/A/Bologna/file.txt
+X-Software\A\winPenPack\Downloads\setup.zip          ->  ~/Scaricati/A/setup.zip
+```
+
+- The Linux folders are the ones of the desktop settings (`~/.config/user-dirs.dirs`),
+  else `~/Documenti` / `~/Scaricati` (or `~/Documents` / `~/Downloads` if those exist).
+- Instances without `User` (for example R, with Documents only) are included.
+- Files are **added or replaced, never deleted** on this PC; `desktop.ini`, `Thumbs.db`,
+  Office lock files (`~$…`) and `*.tmp` are skipped. `--backup` keeps the replaced files
+  in `.profile-sync-backup/<date>/`.
+- First it shows, per folder, the new files, the files that would be overwritten (the
+  first ones by name) and the size; then you always type **`CONFERMA`**. With `-y` /
+  `-N` it needs `--force-overwrite`. `--list` and `-n` only show the counts.
+
 ## Notes
 
 - Firefox, Zen and Thunderbird profiles move between Windows and Linux as they are,
@@ -1070,5 +1092,6 @@ folder names:
   opened, so you have to sign in again (Google sync brings passwords back). Bookmarks,
   history, extensions and settings come across.
 - Options: `-l/--list`, `--apps`, `--profiles`/`--all`, `--force-overwrite`,
+  `--documents`, `--downloads`,
   `--no-delete`, `--backup`, `--include-cache`, `--force`, `--dest APP=DIR`, `--user`,
   plus the usual `-y`, `-N`, `-n`, `-V`, `-h`.
