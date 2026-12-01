@@ -173,13 +173,13 @@ distro-tools/
     │       ├── repo.list
     │       ├── manifest
     │       └── keys/claude-desktop-archive-keyring.asc
-    ├── rename/                     # rename-distro.sh
-    │   └── 20260809-104911/
-    │       ├── etc/{issue,issue.net,lsb-release}
-    │       └── usr/lib/os-release
-    └── snapshot/                   # pkg-snapshot.sh
-        └── pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
+    └── rename/                     # rename-distro.sh
+        └── 20260809-104911/
+            ├── etc/{issue,issue.net,lsb-release}
+            └── usr/lib/os-release
 ```
+
+(`pkg-snapshot.sh` writes its archives in the folder it is launched from.)
 
 ## Adding a repository
 
@@ -229,13 +229,13 @@ Debian or MX Linux system — not only APT packages.
 | Menu entries (`.desktop`), autostart entries, icons, launcher links and scripts | ✓ | ✓ | ✓ |
 | User profiles (Firefox, Thunderbird, settings…) | *planned:* `--with-profiles` | | |
 
-The snapshot is a **JSON manifest** plus the raw files it refers to, in a `.tgz`
-(default) or `.7z` archive. The format is documented in [docs/pkg-snapshot-format.md](docs/pkg-snapshot-format.md).
+The snapshot is a **JSON manifest** plus the raw files it refers to, in a
+`.7z` archive (default) or `.tgz` archive. The format is documented in [docs/pkg-snapshot-format.md](docs/pkg-snapshot-format.md).
 
 ## Requirements
 
 Requirements: `bash`, `dpkg`/`apt` (always present), `jq` to read snapshots
-(installed automatically by `restore` when missing), `curl` or `wget` (Mozilla downloads), `7zip` for `--7z`,
+(installed automatically by `restore` when missing), `curl` or `wget` (Mozilla downloads), `7zip` for `.7z` archives (installed automatically with sudo; without it `save` falls back to `.tgz`),
 `dpkg-repack` for `--with-debs`.
 
 ## Usage
@@ -243,7 +243,7 @@ Requirements: `bash`, `dpkg`/`apt` (always present), `jq` to read snapshots
 ### 1. Save
 
 ```bash
-sudo ./pkg-snapshot.sh save                      # -> data/snapshot/pkg-snapshot_<host>_<YYYYMMDD-HHMM>.tgz
+sudo ./pkg-snapshot.sh save                      # -> ./pkg-snapshot_<host>_<YYYYMMDD-HHMM>.7z (current folder)
 sudo ./pkg-snapshot.sh save --all-data -o /media/usb   # also AppImages, /opt apps, local .debs
 ```
 
@@ -252,8 +252,8 @@ saves only the current user plus the readable system parts.
 
 | Option | |
 |---|---|
-| `-o DIR` / `-n NAME` | output directory (default `data/snapshot/` next to the script) / archive name |
-| `--7z` | `.7z` instead of `.tgz` |
+| `-o DIR` / `-n NAME` | output directory (default: the folder it is launched from, also with sudo; the archive belongs to the user who called sudo) / archive name |
+| `--7z` / `--tgz` | `.7z` archive (default) / `.tgz` archive (no 7-Zip needed) |
 | `-u daniele,anna` / `--no-users` | only some users / system items only |
 | `--appimages auto\|all\|none` | AppImage files to store (default `auto`: those that cannot be downloaded again) |
 | `--with-opt` / `--no-opt` | store all the `/opt`-like folders / none (default: only known apps such as Invoicex) |
@@ -281,18 +281,18 @@ Add your own in `~/.config/pkg-snapshot/catalog.conf`, one per line:
 ### 2. Look inside
 
 ```bash
-./pkg-snapshot.sh show snapshot.tgz              # summary
-./pkg-snapshot.sh show snapshot.tgz --packages   # manually installed APT packages
-./pkg-snapshot.sh show snapshot.tgz --json       # the whole manifest
+./pkg-snapshot.sh show snapshot.7z              # summary
+./pkg-snapshot.sh show snapshot.7z --packages   # manually installed APT packages
+./pkg-snapshot.sh show snapshot.7z --json       # the whole manifest
 ```
 
 ### 3. What did I add or remove? (`diff`)
 
 ```bash
-./pkg-snapshot.sh diff mx-default.tgz mx-mine.tgz          # stock MX vs my MX
-./pkg-snapshot.sh diff old-pc.tgz                          # snapshot vs this machine now
+./pkg-snapshot.sh diff mx-default.7z mx-mine.7z          # stock MX vs my MX
+./pkg-snapshot.sh diff old-pc.7z                          # snapshot vs this machine now
 ./pkg-snapshot.sh diff build-iso-mx/Template/mxkde         # the mxkde template vs this machine
-./pkg-snapshot.sh diff a.tgz b.tgz --removed -f md -o removed.md
+./pkg-snapshot.sh diff a.7z b.7z --removed -f md -o removed.md
 ```
 
 ```
@@ -952,7 +952,7 @@ mode 755, without `.sh`. The release is read from the header line of each script
 | a file or link not from this suite | left alone unless you confirm, or `--replace` |
 
 The scripts that use files next to them (`repo-sync` with `data/repo`,
-`rename-distro` with its backups, `pkg-snapshot` with `data/snapshot`, `wallpapers`
+`rename-distro` with its backups, `wallpapers`
 with `wallpapers/`, `install-scripts` itself) are listed but not ticked: a copy in
 `/usr/local/bin` would not find those files, so for them a link is better. `--all`
 copies them anyway, with a warning. `/usr/local/bin` is the place for programs

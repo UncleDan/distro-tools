@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 15-34-24
+# pkg-snapshot.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 19-27-24
 #
 # Save, restore and turn into an MX respin everything that is installed on a
 # Debian / MX Linux system: APT packages, APT repositories and signing keys,
@@ -7,7 +7,7 @@
 # from tarballs (Firefox, Thunderbird, ... in /opt or in the user's home).
 #
 # Snapshot format: a JSON manifest (manifest.json) plus the raw files it refers
-# to, packed in a .tgz (default) or .7z archive. See docs/pkg-snapshot-format.md.
+# to, packed in a .7z (default) or .tgz archive. See docs/pkg-snapshot-format.md.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -19,10 +19,8 @@ FORMAT_VERSION=1
 PROG="pkg-snapshot"
 ME=${0##*/}
 
-# Resolve symlinks (install-scripts.sh links this file into /usr/local/bin),
-# so the default output folder is data/snapshot/ next to the real script.
-SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+# The default output folder is the one it is launched from (also with sudo:
+# the archive is then given to the user who called sudo).
 
 #------------------------------------------------------------------------------
 # Output helpers
@@ -213,6 +211,35 @@ ensure_jq() {
     have jq || die "jq is required to read a snapshot: sudo apt install jq"
 }
 
+# find_7z: print the first 7-Zip program that really runs. "command -v" alone is
+# not enough: /usr/bin/7z of the "7zip" package is a small wrapper that fails
+# when /usr/lib/7zip/7z is missing.
+find_7z() {
+    local c p
+    for c in 7zz 7z 7za; do
+        p=$(command -v "$c" 2>/dev/null) || continue
+        [[ -x $p ]] && "$p" i >/dev/null 2>&1 </dev/null && { printf '%s\n' "$p"; return 0; }
+    done
+    return 1
+}
+
+# ensure_7z: set SEVENZ; install (or repair) the "7zip" package (p7zip-full on older
+# releases) when running as root. Returns 1 if there is still no 7-Zip.
+ensure_7z() {
+    SEVENZ=$(find_7z) && return 0
+    if is_root && have apt-get; then
+        info "7-Zip not found: installing the 7zip package"
+        local pkg
+        for pkg in 7zip p7zip-full; do
+            apt-get install -y --reinstall "$pkg" >/dev/null 2>&1 \
+                || { apt-get update >/dev/null 2>&1 && apt-get install -y --reinstall "$pkg" >/dev/null 2>&1; } \
+                || continue
+            SEVENZ=$(find_7z) && { ok "Installed $pkg ($SEVENZ)"; return 0; }
+        done
+    fi
+    return 1
+}
+
 # jqm [jq options...] FILTER: query the manifest of the open snapshot
 jqm() { jq -r "$@" "$MANIFEST"; }
 
@@ -294,16 +321,17 @@ Create a snapshot of the software installed on this machine.
 Run it with sudo to include every user and all system files.
 
 Options:
-  -o, --output DIR     Where to write the archive (default: data/snapshot/ next to the script)
+  -o, --output DIR     Where to write the archive (default: the current folder)
   -n, --name NAME      Archive base name (default: pkg-snapshot_<host>_<date>)
-      --7z             Pack as .7z instead of .tgz (needs 7z / 7zz)
+      --7z             Pack as .7z (default; needs 7-Zip, installed with sudo if missing)
+      --tgz            Pack as .tgz instead (no 7-Zip needed)
   -u, --users LIST     Only these users (comma separated). Default: all human users
       --no-users       System-wide items only (no per-user Flatpak/AppImage/...)
       --appimages MODE AppImage files to store: auto (default: those that cannot be
                        downloaded again automatically, e.g. pCloud, Avidemux),
                        all, none
       --with-appimages Same as --appimages all
-      --with-opt       Store ALL the tarball application folders (/opt/..., ~/.local/opt/...)
+      --with-opt       Store ALL the tarball application folders (/opt/..., ~/.local/lib/..., ~/.local/opt/...)
       --no-opt         Store none of them (default: only known apps such as Invoicex)
       --with-debs      Also store the locally installed .deb packages (dpkg-repack)
       --all-data       Same as --appimages all --with-opt --with-debs
@@ -314,14 +342,15 @@ EOF
 }
 
 cmd_save() {
-    local outdir="" name="" use7z="" users_filter="" no_users=""
+    local outdir="" name="" use7z=1 want7z="" users_filter="" no_users=""
     local keep=""
     APPIMAGE_MODE=auto OPT_MODE=auto WITH_DEBS="" WITH_PROFILES=""
     while (( $# )); do
         case $1 in
             -o|--output)     outdir=$2; shift ;;
             -n|--name)       name=$2; shift ;;
-            --7z)            use7z=1 ;;
+            --7z)            use7z=1 want7z=1 ;;
+            --tgz)           use7z="" want7z="" ;;
             -u|--users)      users_filter=$2; shift ;;
             --no-users)      no_users=1 ;;
             --with-appimages) APPIMAGE_MODE=all ;;
@@ -340,15 +369,11 @@ cmd_save() {
     done
 
     have dpkg-query || die "This does not look like a Debian based system (dpkg-query missing)"
-    if [[ -z $outdir ]]; then
-        outdir=$SCRIPT_DIR/data/snapshot
-        mkdir -p "$outdir" || die "Cannot create $outdir"
-        # leave data/ owned by the real user, as the other distro-tools scripts do
-        if is_root && [[ -n ${SUDO_USER:-} ]]; then
-            chown "$SUDO_USER:" "$SCRIPT_DIR/data" "$outdir" 2>/dev/null || true
-        fi
-    fi
+    # default: the folder it is launched from (sudo keeps it), not next to the
+    # script, which may be a root-only place such as /usr/src
+    [[ -n $outdir ]] || outdir=$PWD
     [[ -d $outdir ]] || die "Output directory not found: $outdir"
+    [[ -w $outdir ]] || die "Cannot write in $outdir: use -o DIR"
     outdir=$(cd "$outdir" && pwd)
 
     local host stamp
@@ -357,8 +382,12 @@ cmd_save() {
     [[ -n $name ]] || name="${PROG}_${host}_${stamp}"
 
     if [[ -n $use7z ]]; then
-        SEVENZ=$(command -v 7zz || command -v 7z || command -v 7za) \
-            || die "--7z: no 7z program found (sudo apt install 7zip or p7zip-full)"
+        # checked before the (long) collection, whether .7z was asked or is the default
+        if ! ensure_7z; then
+            [[ -n $want7z ]] && die "--7z: 7-Zip is not installed or does not work (sudo apt install 7zip, or use --tgz)"
+            warn "7-Zip is not installed or does not work: packing as .tgz (sudo apt install 7zip for .7z)"
+            use7z=""
+        fi
     fi
 
     is_root || warn "Not running as root: only the current user and the readable system files will be saved (use sudo for a complete snapshot)."
@@ -403,9 +432,20 @@ cmd_save() {
     local archive
     if [[ -n $use7z ]]; then
         archive=$outdir/$name.7z
-        local snl=()
-        [[ ${SEVENZ##*/} == 7zz ]] && snl=(-snl)
-        ( cd "$WORK" && "$SEVENZ" a -bso0 -bsp0 "${snl[@]}" "$archive" "$name" ) || die "7z failed"
+        # 7-Zip (7zz, and 7z of the "7zip" package) stores symbolic links as links
+        # with -snl; without it a link is followed, and a broken one is a warning.
+        # p7zip (the old 7z) has no -snl.
+        local snl=() rc=0 log=$WORK/7z.log
+        "$SEVENZ" 2>/dev/null | head -n 3 | grep -qi p7zip || snl=(-snl)
+        ( cd "$WORK" && "$SEVENZ" a -bso0 -bsp0 -bse1 "${snl[@]}" "$archive" "$name" ) >"$log" 2>&1 || rc=$?
+        # exit status 1 = warnings only (e.g. an unreadable file): the archive is there
+        if (( rc == 1 )) && [[ -s $archive ]]; then
+            warn "7z finished with warnings:"
+            grep -v '^\s*$' "$log" | tail -n 15 | sed 's/^/      /' >&2
+        elif (( rc != 0 )); then
+            grep -v '^\s*$' "$log" | tail -n 20 | sed 's/^/      /' >&2
+            die "7z failed (exit status $rc, program $SEVENZ)"
+        fi
     else
         archive=$outdir/$name.tgz
         tar -C "$WORK" -czf "$archive" "$name" || die "tar failed"
@@ -700,7 +740,7 @@ save_appimages() {
     for e in "${SAVE_USERS[@]}"; do
         u=${e%%$'\t'*} h=${e#*$'\t'}
         # non hidden directories (pCloud is usually ~/pcloud, AppImageLauncher uses ~/Applications)
-        # plus ~/.local/bin, ~/.local/opt and the Zen AppImage script folder
+        # plus ~/.local/bin, ~/.local/lib, ~/.local/opt and the Zen AppImage script folder
         while IFS= read -r -d '' p; do
             is_appimage "$p" || continue
             appimage_add user "$u" "$p"; ((found++))
@@ -814,7 +854,9 @@ save_tarballs() {
     for e in "${SAVE_USERS[@]}"; do
         u=${e%%$'\t'*} h=${e#*$'\t'}
         # ~/.tarball-installations is used by the official Zen installer
-        for d in "$h"/.tarball-installations/* "$h"/.local/opt/* "$h"/opt/* "$h"/Applications/* "$h"/apps/* "$h"/*; do
+        # ~/.local/lib/<app> is where app-install puts them now (UAPI.9); only known
+        # apps and Mozilla-like trees there, not the libraries of other programs
+        for d in "$h"/.tarball-installations/* "$h"/.local/opt/* "$h"/.local/lib/* "$h"/opt/* "$h"/Applications/* "$h"/apps/* "$h"/*; do
             [[ -d $d && ! -L $d ]] || continue
             case $d in
                 "$h"/.tarball-installations/*|"$h"/.local/opt/*|"$h"/opt/*|"$h"/Applications/*|"$h"/apps/*)
@@ -966,9 +1008,11 @@ open_snapshot() {  # archive-or-directory -> sets SNAP, MANIFEST, WORK
         trap 'rm -rf "$WORK"' EXIT
         case $src in
             *.7z)
-                local z
-                z=$(command -v 7zz || command -v 7z || command -v 7za) || die "No 7z program found (sudo apt install 7zip)"
-                "$z" x -bso0 -bsp0 -y -o"$WORK" "$src" || die "Cannot extract $src" ;;
+                ensure_7z || die "7-Zip is needed to open $src: sudo apt install 7zip"
+                local rc=0
+                "$SEVENZ" x -bso0 -bsp0 -y -o"$WORK" "$src" || rc=$?
+                (( rc <= 1 )) || die "Cannot extract $src (7z exit status $rc)"
+                (( rc == 0 )) || warn "7z extracted $src with warnings" ;;
             *)  tar -xf "$src" -C "$WORK" || die "Cannot extract $src" ;;
         esac
         local m
@@ -2395,7 +2439,7 @@ diff_rows() {
         self=$(readlink -f "$0")
         tmp=$(mktemp -d "/tmp/${PROG}-diff.XXXXXX")
         info "Reading the current system..." >&2
-        "$self" save -o "$tmp" -n current --appimages none --no-opt >/dev/null 2>&1 \
+        "$self" save -o "$tmp" -n current --tgz --appimages none --no-opt >/dev/null 2>&1 \
             || { rm -rf "$tmp"; die "Could not read the current system"; }
         src=$tmp/current.tgz
         trap 'rm -rf "$tmp"' RETURN
@@ -2539,7 +2583,7 @@ usage() {
 $PROG $VERSION - save / restore / respin the software of a Debian or MX Linux system
 
 Usage:
-  sudo $ME save    [options]              create a snapshot (.tgz or .7z)
+  sudo $ME save    [options]              create a snapshot (.7z or .tgz)
        $ME show    SNAPSHOT [options]     show what a snapshot contains
   sudo $ME restore SNAPSHOT [options]     reinstall everything on this machine
        $ME diff    OLD [NEW] [options]    programs added/removed, by channel
