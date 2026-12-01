@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 16-51-49
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 17-48-12
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -17,6 +17,11 @@ set -o pipefail
 shopt -s nullglob
 
 VERSION="26.11"
+
+# Language of Firefox and Thunderbird (language pack from the Mozilla
+# repository, tarball download): a Mozilla code such as it, de, fr, pt-BR.
+# Empty = the system language ($LANG). --lang CODE overrides it.
+DEFAULT_LANG="it"
 PROG="app-install"
 ME=${0##*/}
 
@@ -672,21 +677,36 @@ find_local() {  # id pattern(s)...
     [[ -n $best ]] && printf '%s' "$best"
 }
 
-mozilla_url() {  # firefox|thunderbird
-    local os lang=${MOZ_LANG:-}
-    case $ARCH in amd64) os=linux64 ;; arm64) os=linux64-aarch64 ;; *) os=linux ;; esac
+# Mozilla language code: --lang, else DEFAULT_LANG, else the system language
+moz_lang() {
+    local lang=${MOZ_LANG:-$DEFAULT_LANG}
     if [[ -z $lang ]]; then
         lang=${LANG%%.*}
-        case $lang in ""|C|POSIX) lang=en-US ;; en_US|en_GB|pt_BR|pt_PT|es_ES|es_AR|es_MX|zh_CN|zh_TW) lang=${lang/_/-} ;; *) lang=${lang%%_*} ;; esac
+        case $lang in
+            ""|C|POSIX) lang=en-US ;;
+            en_US|en_GB|pt_BR|pt_PT|es_ES|es_AR|es_MX|zh_CN|zh_TW) lang=${lang/_/-} ;;
+            *) lang=${lang%%_*} ;;
+        esac
     fi
-    echo "https://download.mozilla.org/?product=$1-latest-ssl&os=$os&lang=$lang"
+    printf '%s' "$lang"
+}
+mozilla_url() {  # firefox|thunderbird
+    local os
+    case $ARCH in amd64) os=linux64 ;; arm64) os=linux64-aarch64 ;; *) os=linux ;; esac
+    echo "https://download.mozilla.org/?product=$1-latest-ssl&os=$os&lang=$(moz_lang)"
 }
 
 l10n_pkg() {  # firefox|thunderbird -> language pack name if it exists
-    local lang=${MOZ_LANG:-${LANG%%.*}}
-    lang=${lang%%_*}; lang=${lang,,}
-    [[ -z $lang || $lang == c || $lang == posix || $lang == en ]] && return 1
-    has_candidate "$1-l10n-$lang" && echo "$1-l10n-$lang"
+    local lang
+    lang=$(moz_lang); lang=${lang,,}
+    [[ $lang == en || $lang == en-us ]] && return 1          # built in
+    if has_candidate "$1-l10n-$lang"; then
+        info "language: $lang ($1-l10n-$lang)"
+        echo "$1-l10n-$lang"
+    else
+        warn "language pack $1-l10n-$lang not found in the repositories: $1 stays in English (another code: --lang)"
+        return 1
+    fi
 }
 
 #------------------------------------------------------------------------------
@@ -1364,7 +1384,9 @@ How:
                         (which go in your home by default: pCloud updates itself
                         and Invoicex writes in its folder; an existing /opt copy
                         is moved, data included)
-      --lang CODE       Language of the Mozilla language pack / tarball (e.g. it)
+      --lang CODE       Language of Firefox / Thunderbird: language pack or
+                        tarball (default: ${DEFAULT_LANG:-system language}, set
+                        by DEFAULT_LANG at the top of the script)
       --force           Replace AppImages/tarballs that are already there
       --remove-esr      Remove firefox-esr after installing Firefox
       --keep-esr        Keep firefox-esr
