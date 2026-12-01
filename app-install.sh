@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 17-48-12
+# app-install.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 26.11 - 2026-11-30 22-43-01
 #
 # Install a set of applications on Debian / MX Linux from the best available
 # source: the official APT repository first, then the official .deb, then the
@@ -299,7 +299,8 @@ PRIVATE_HELP="Private resources (distro-tools-private, see README):
 #   id | name | methods in order of preference | APT package(s) | web page | needed packages
 # methods: repo (official APT repository), deb (official .deb that adds its own
 # repository), apt (already configured repositories), appimage, tarball,
-# local (a file you downloaded by hand, searched in ~/Downloads, ~/Scaricati, .)
+# local (a file you downloaded by hand, searched in the download folder - ~/Scaricati,
+# ~/Downloads - and in .; on a terminal the script shows the page and waits for it)
 #------------------------------------------------------------------------------
 APPS=(
     'firefox|Firefox|repo tarball|firefox|https://www.mozilla.org/firefox/|'
@@ -309,7 +310,7 @@ APPS=(
     'teamviewer|TeamViewer|deb|teamviewer|https://www.teamviewer.com/download/linux/|'
     'avidemux|Avidemux|apt appimage|avidemux avidemux-qt|https://avidemux.sourceforge.net/download.html|libfuse2t64'
     'pcloud|pCloud Drive|local|pcloud|https://www.pcloud.com/download-free-online-cloud-file-storage.html|libfuse2t64 fuse3'
-    'invoicex|Invoicex|local apt|invoicex|https://www.invoicex.it/|default-jre'
+    'invoicex|Invoicex|local apt|invoicex|https://www.invoicex.it/download/|default-jre'
     'claude|Claude Desktop|repo|claude-desktop|https://code.claude.com/docs/en/desktop-linux|'
     'vscode|Visual Studio Code|repo|code|https://code.visualstudio.com/|'
     'vscodium|VSCodium|repo|codium|https://vscodium.com/|'
@@ -647,8 +648,93 @@ install_tarball() {
     ok "$name -> $dest"
 }
 
+# Download folders of the user: the one of the desktop settings
+# (XDG_DOWNLOAD_DIR in ~/.config/user-dirs.dirs: ~/Scaricati on an Italian
+# system), then ~/Scaricati and ~/Downloads, then the current directory
+download_dirs() {
+    local x="" d seen=" "
+    if [[ -r $REAL_HOME/.config/user-dirs.dirs ]]; then
+        x=$(sed -n 's/^XDG_DOWNLOAD_DIR="\(.*\)"$/\1/p' "$REAL_HOME/.config/user-dirs.dirs" | tail -n1)
+        x=${x//\$HOME/$REAL_HOME}
+    fi
+    for d in "$x" "$REAL_HOME/Scaricati" "$REAL_HOME/Downloads" "$PWD"; do
+        [[ -n $d && -d $d && $seen != *" $d "* ]] || continue
+        seen+="$d "; printf '%s\n' "$d"
+    done
+}
+# Where to tell the user to save a download
+download_dir() {
+    local d
+    d=$(download_dirs | head -n1)
+    [[ -n $d && $d != "$PWD" ]] || d=$REAL_HOME/Scaricati
+    printf '%s' "$d"
+}
+
+# Applications without a direct download link: what to do on their page
+declare -A DL_WHAT=(
+    [pcloud]="the Linux version (an AppImage, sometimes saved simply as \"pcloud\")"
+    [invoicex]="the Linux package of Invoicex (.zip / .tar.gz)"
+    [veeam]="the .deb repository package (veeam-release-deb_*.deb): register or sign in, choose Debian/Ubuntu and version 13, press \"Get Link\", then \"Download\""
+)
+
+# open_page URL: open a web page in the browser of the user (also under sudo)
+open_page() {
+    local uid; uid=$(id -u "$REAL_USER" 2>/dev/null)
+    as_real_user env DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-$REAL_HOME/.Xauthority}" \
+        ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY=$WAYLAND_DISPLAY} XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+        xdg-open "$1" >/dev/null 2>&1 &
+}
+
+# wait_download ID PATTERN...: when nothing was found, show the page to visit
+# and wait until the file appears in the download folder (then print its path).
+# Only on a terminal, and not with --yes / --non-interactive / --dry-run.
+wait_download() {
+    local id=$1; shift
+    [[ -z $ASSUME_YES && -z $DRY_RUN ]] || return 1
+    { : </dev/tty >/dev/tty; } 2>/dev/null || return 1
+    local page name dir f="" last="" size="" key
+    page=$(app_field "$id" 5); name=$(app_field "$id" 2); dir=$(download_dir)
+    {
+        printf '\n  %s%s: no direct download link.%s\n' "$C_BOLD" "$name" "$C_0"
+        printf '  1. Open %s%s%s\n' "$C_C" "$page" "$C_0"
+        printf '  2. Download %s\n' "${DL_WHAT[$id]:-the Linux package}"
+        printf '  3. Save it in %s%s%s: the installation goes on by itself\n' "$C_BOLD" "$dir" "$C_0"
+        printf '  %sO%s open the page in the browser   %sEnter%s check again   %sS%s skip\n' \
+            "$C_BOLD" "$C_0" "$C_BOLD" "$C_0" "$C_BOLD" "$C_0"
+    } >/dev/tty
+    while :; do
+        # a file is taken when it is there and its size no longer changes
+        f=""
+        local d p c
+        while IFS= read -r d; do
+            for p in "$@"; do
+                for c in "$d"/$p; do
+                    [[ -f $c ]] || continue
+                    case $c in *.part|*.crdownload|*.download|*.tmp) continue ;; esac
+                    [[ -z $f || $c -nt $f ]] && f=$c
+                done
+            done
+        done < <(download_dirs)
+        if [[ -n $f ]]; then
+            local now; now=$(stat -c %s "$f" 2>/dev/null)
+            if [[ $f == "$last" && $now == "$size" && $now -gt 0 ]]; then
+                printf '  %s✓%s found %s\n' "$C_G" "$C_0" "$f" >/dev/tty
+                printf '%s' "$f"; return 0
+            fi
+            last=$f size=$now
+        fi
+        key=""
+        IFS= read -rsn1 -t 2 key </dev/tty || true
+        case $key in
+            [oO]) open_page "$page"; printf '  :: opening %s\n' "$page" >/dev/tty ;;
+            [sSqQ]) printf '  - skipped\n' >/dev/tty; return 1 ;;
+        esac
+    done
+}
+
 # Look for a file downloaded by hand: --file ID=PATH, else apps/ID/ of the
-# private resources, else ~/Downloads, ~/Scaricati, .
+# private resources, else the download folder (~/Scaricati, ~/Downloads), .
 find_local() {  # id pattern(s)...
     local id=$1; shift
     [[ -n ${LOCAL_FILE[$id]:-} ]] && { printf '%s' "${LOCAL_FILE[$id]}"; return 0; }
@@ -665,15 +751,15 @@ find_local() {  # id pattern(s)...
         fi
         [[ -n $best ]] && { info "private resources: ${best#"$PRIV_ROOT"/}"; printf '%s' "$best"; return 0; }
     fi
-    for d in "$REAL_HOME/Downloads" "$REAL_HOME/Scaricati" "$PWD"; do
-        [[ -d $d ]] || continue
+    while IFS= read -r d; do
         for p in "$@"; do
             for f in "$d"/$p; do
                 [[ -f $f ]] || continue
+                case $f in *.part|*.crdownload|*.download|*.tmp) continue ;; esac
                 [[ -z $best || $f -nt $best ]] && best=$f
             done
         done
-    done
+    done < <(download_dirs)
     [[ -n $best ]] && printf '%s' "$best"
 }
 
@@ -823,8 +909,9 @@ local_pcloud() {
         return 0
     fi
     f=$(find_local pcloud 'pcloud*' 'pCloud*')
+    [[ -n $f ]] || f=$(wait_download pcloud 'pcloud*' 'pCloud*')
     if [[ -z $f ]]; then
-        todo "pCloud: download the AppImage from $(app_field pcloud 5) into ~/Downloads (or apps/pcloud/ of distro-tools-private), then run: sudo $ME pcloud  (or --file pcloud=/path/to/file)"
+        todo "pCloud: download the AppImage from $(app_field pcloud 5) into $(download_dir) (or apps/pcloud/ of distro-tools-private), then run: sudo $ME pcloud  (or --file pcloud=/path/to/file)"
         return 2
     fi
     info "using $f"
@@ -839,8 +926,9 @@ local_invoicex() {
         return
     fi
     f=$(find_local invoicex 'invoicex*' 'Invoicex*')
+    [[ -n $f ]] || f=$(wait_download invoicex 'invoicex*' 'Invoicex*')
     if [[ -z $f ]]; then
-        todo "Invoicex: download the Linux package from $(app_field invoicex 5) into ~/Downloads (or apps/invoicex/ of distro-tools-private), then run: sudo $ME invoicex  (or --file invoicex=/path/to/file)"
+        todo "Invoicex: download the Linux package from $(app_field invoicex 5) into $(download_dir) (or apps/invoicex/ of distro-tools-private), then run: sudo $ME invoicex  (or --file invoicex=/path/to/file)"
         return 2
     fi
     info "using $f"
@@ -979,9 +1067,19 @@ deb_veeam() {
     [[ $ARCH == amd64 ]] || { warn "Veeam Agent for Linux: only amd64 is handled here"; return 1; }
     local pool=https://repository.veeam.com/backup/linux/agent/dpkg/debian/public/pool/veeam/v/veeam-release-deb
     if ! repo_present repository.veeam.com; then
-        local rel
-        rel=$(curl -fsSL "$pool/" 2>/dev/null | grep -oE 'veeam-release-deb_[0-9.]+_amd64\.deb' | sort -uV | tail -n1)
-        deb_install_url "$pool/${rel:-veeam-release-deb_1.0.11_amd64.deb}" veeam-release-deb || return 1
+        local rel f
+        # The current veeam-release (Agent 13, needed on Debian 13 / MX 25) is
+        # only on veeam.com after signing in: a file downloaded by hand wins
+        f=$(find_local veeam 'veeam-release*.deb')
+        [[ -n $f ]] || f=$(wait_download veeam 'veeam-release*.deb')
+        if [[ -n $f ]]; then
+            info "using $f"
+            apt_update; apt_get install -y "$(readlink -f "$f")" || return 1
+        else
+            warn "Veeam: no veeam-release package downloaded from $(app_field veeam 5): using the public one, which may be an older release (Agent 6 does not support Debian 13; save veeam-release-deb_13*.deb in $(download_dir) and run again)"
+            rel=$(curl -fsSL "$pool/" 2>/dev/null | grep -oE 'veeam-release-deb_[0-9.]+_amd64\.deb' | sort -uV | tail -n1)
+            deb_install_url "$pool/${rel:-veeam-release-deb_1.0.11_amd64.deb}" veeam-release-deb || return 1
+        fi
         APT_UPDATED=""
     fi
     apt_update
@@ -1363,8 +1461,11 @@ Without APPs (and without --all / --missing) a checklist is shown. Applications:
 $(for id in $(app_ids); do printf '  %-12s %-20s methods: %s\n' "$id" "$(app_field "$id" 2)" "$(app_field "$id" 3)"; done)
 
 Methods: repo, deb, apt, appimage, tarball, local (a file downloaded by hand:
-apps/ID/ of the private resources, then ~/Downloads, ~/Scaricati and the
-current directory).
+apps/ID/ of the private resources, then the download folder - ~/Scaricati,
+~/Downloads - and the current directory). When it is missing (pCloud, Invoicex,
+Veeam), the script shows the page to visit and waits until the file is saved in
+the download folder, then installs it (not with --yes / -N: those list it as
+a manual step).
 Example: sudo $ME firefox thunderbird zen:tarball pcloud
 
 Selection (no checklist when one of these, or an APP, is given):

@@ -799,14 +799,14 @@ Thunderbird still uses it.
 | Google Chrome | official `.deb` | the package adds Google's repository itself (amd64 only) |
 | TeamViewer | official `.deb` | the package adds TeamViewer's repository itself |
 | Avidemux | configured repos (e.g. MX) → AppImage (SourceForge) | |
-| pCloud | AppImage downloaded by hand | no stable direct link: put it in `~/Downloads` (or `--file pcloud=PATH`) |
-| Invoicex | package downloaded by hand → configured repos | `.zip`/`.tar.gz` → `/opt/invoicex` (writable by you), `.deb`, or installer `.sh`; installs `default-jre` |
+| pCloud | AppImage downloaded by hand | no stable direct link: the script shows the page and waits for the file in the download folder (or `--file pcloud=PATH`) |
+| Invoicex | package downloaded by hand (the script shows the page and waits) → configured repos | `.zip`/`.tar.gz` → `/opt/invoicex` (writable by you), `.deb`, or installer `.sh`; installs `default-jre` |
 | Claude Desktop | Anthropic APT repo | key fingerprint checked |
 | VS Code | Microsoft APT repo | |
 | VSCodium | VSCodium APT repo | |
 | AnyDesk | AnyDesk APT repo | same key file and list as AnyDesk's own guide (`keys.anydesk.com.asc`, `anydesk-stable.list`) |
 | Webex | official `.deb` | amd64 only; it adds no repository, so run it again to update |
-| Veeam Agent for Linux | official `veeam-release` package → Veeam APT repo | amd64; `blksnap veeam` on kernel 5.10+ (Debian 11+, Ubuntu 22.04+, headers of the running kernel), `veeam` alone on older ones |
+| Veeam Agent for Linux | `veeam-release` package downloaded by hand (Agent 13, behind a login: the script shows the page and waits) or the public one → Veeam APT repo | amd64; `blksnap veeam` on kernel 5.10+ (Debian 11+, Ubuntu 22.04+, headers of the running kernel), `veeam` alone on older ones |
 
 - AppImages go to `/opt/AppImages/<Name>.AppImage`, with a link in `/usr/local/bin`,
   a menu entry and the icon taken from the AppImage; tarballs go to `/opt/<app>`.
@@ -819,6 +819,12 @@ Thunderbird still uses it.
   `~/Applications`, Invoicex in `~/.local/lib/invoicex`. A copy already in `/opt` (or in
   the old `~/.local/opt`) is moved there, data included, with link, menu entry and
   pCloud's autostart updated. `--system` keeps them in `/opt` like the others.
+- **No direct download link** (pCloud, Invoicex, Veeam Agent 13): when the file is not
+  already there, the script shows the page to visit and what to download, can open it
+  in the browser (`O`), and waits until the file is saved in the download folder: the
+  one of the desktop settings (`~/Scaricati` on an Italian system), `~/Scaricati` or
+  `~/Downloads`. As soon as the download is complete the installation goes on by
+  itself (`S` skips). With `-y` / `-N` it is listed as a manual step instead.
 - Repositories are written in deb822 format (`/etc/apt/sources.list.d/*.sources`) with the
   keys in `/etc/apt/keyrings`; an existing repository for the same URL is reused.
 
